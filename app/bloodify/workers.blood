@@ -67,10 +67,16 @@ pub fn pic_of(move img: image.Image, w: Want) -> Pic fails { NoPicture } {
     Pic { want: w.clone(), tokens: visuals.cover_tokens(small.pixels), pixels: small.pixels, side: w.side }
 }
 
+priv fn sidecar_lrc_path(path: str) -> str {
+    let last_dot = path.rfind(".") ?? return ""
+    let last_slash = path.rfind("/") ?? 0
+    if last_dot > last_slash { "${path[0..last_dot]}.lrc" } else { "" }
+}
+
 pub fn picture_bytes(dir: str, made_up: str, url: str) -> Vec<u8> needs { librespot.Web, librespot.Journal, std.sys.Fs } fails { NoPicture } {
     if url.starts_with("pretend:") { return try { std.sys.Fs.read("$made_up/${url.replace("pretend:", "")}.jpg")? } catch { _ => fail NoPicture {} } }
     if url.starts_with("file:") {
-        let t = try { sound.read_tags(url.replace("file:", ""))? } catch { _ => fail NoPicture {} }
+        let t = try { sound.read_tags(url[5..])? } catch { _ => fail NoPicture {} }
         if t.cover is .Some(c) { return c.bytes.clone() }
         fail NoPicture {}
     }
@@ -85,23 +91,93 @@ pub fn picture_bytes(dir: str, made_up: str, url: str) -> Vec<u8> needs { libres
     r.body
 }
 
-pub enum ToFiles { Folders(Vec<str>), Words(str), Keep { path: str, text: str } }
+pub enum ToFiles {
+    Folders(Vec<str>)
+    Words(str)
+    Keep { path: str, text: str }
+    ChatLive(str)
+    LoadPlays { path: str }
+    SavePlays { path: str, text: str }
+}
+
+priv fn collect_m3us(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            collect_m3us(path, mut out)
+        } else {
+            let ext = (std.path.extension(e.name) ?? "").lower()
+            if ext == "m3u" || ext == "m3u8" { out.push(path) }
+        }
+    }
+}
+
+priv fn m3u_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    let dot = std.bytes.rfind_byte(name, '.') ?? name.len()
+    let stem: view str = name[..dot]
+    stem.to_owned()
+}
+
+priv fn parse_extinf(line: str) -> (u64, str, str) {
+    let body = line[8..].trim()
+    let comma = body.find(",") ?? return (0, "", "")
+    let secs = std.num.parse_u64(body[0..comma].trim()) ?? 0
+    let label = body[comma + 1..].trim()
+    let dash = label.find(" - ") ?? return (secs * 1000, "", label)
+    (secs * 1000, label[0..dash].trim(), label[dash + 3..].trim())
+}
 
 /// Reads the folders of songs, or the words in a file, or writes what is to be kept.
 priv fn files(m: ToFiles, news: std.sync.Channel<News>) needs { std.sys.Fs, std.tasks.Tasks } {
         match m {
             .Keep { path, text } => std.sys.Fs.write_atomic(path, text) ?? {}
+            .LoadPlays { path } => {
+                let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                let _ = news.try_send(.PlaysLoaded(text))
+            }
+            .SavePlays { path, text } => {
+                if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() {
+                    std.sys.Fs.make_dir_all(dir) ?? {}
+                }
+                std.sys.Fs.write_atomic(path, text) ?? {}
+            }
+            .ChatLive(path) => {
+                if (try std.sys.Fs.read(path)).ok() is .Some(bytes) {
+                    let text = std.text.from_utf8_lossy(bytes)
+                    let _ = news.try_send(.ChatLive(text))
+                }
+            }
             .Words(uri) => {
                 let words: Words = .Missing
-                if (try sound.read_tags(uri.replace("file:", ""))).ok() is .Some(t) {
+                let path = if uri.starts_with("file:") { uri[5..].clone() } else { uri.clone() }
+                if (try sound.read_tags(path)).ok() is .Some(t) {
                     let ls = if t.lines.is_empty() { sound.parse_lrc(t.lyrics) } else { t.lines }
                     if !ls.is_empty() { words = .Timed([Verse { ms: l.ms, words: l.text.clone() } for l in ls]) } else if !t.lyrics.is_empty() { words = .Plain(t.lyrics.lines()) }
+                }
+                if words is .Missing && uri.starts_with("file:") {
+                    let lrc_path = sidecar_lrc_path(path)
+                    if !lrc_path.is_empty() {
+                        if (try std.sys.Fs.read(lrc_path)).ok() is .Some(bytes) {
+                            let text = std.text.from_utf8_lossy(bytes)
+                            let ls = sound.parse_lrc(text)
+                            if !ls.is_empty() {
+                                words = .Timed([Verse { ms: l.ms, words: l.text.clone() } for l in ls])
+                            } else if !text.trim().is_empty() {
+                                words = .Plain(text.lines())
+                            }
+                        }
+                    }
                 }
                 let _ = news.try_send(.Words { uri: uri.clone(), words })
             }
             .Folders(dirs) => {
                 let songs: Vec<Song> = []
                 let rows: Vec<Row> = []
+                let by_path: Map<str, u32> = Map.new()
+                let m3us: Vec<str> = []
                 for dir in dirs {
                     let f = try { sound.read_folder(dir)? } catch { e => {
                         let _ = news.try_send(.ListFailed { uri: "", why: "$dir can't be read: $e" })
@@ -109,12 +185,61 @@ priv fn files(m: ToFiles, news: std.sync.Channel<News>) needs { std.sys.Fs, std.
                     } }
                     for x in f.songs {
                         let uri = "file:${x.path}"
-                        rows.push(Row { song: songs.len().to_u32(), mark: uri.clone() })
+                        let idx = songs.len().to_u32()
+                        by_path.insert(clean_path(x.path), idx)
+                        rows.push(Row { song: idx, mark: uri.clone() })
                         songs.push(Song { uri: uri.clone(), name: x.title(), by: x.tags.artist.clone(), album: x.tags.album.clone(), cover: if x.tags.has_cover { uri } else { "" }, ms: (x.tags.seconds * 1000.0).to_u64() })
                     }
+                    collect_m3us(dir, mut m3us)
                 }
+                m3us.sort()
                 let n = rows.len()
-                let _ = news.try_send(.List { list: List { uri: LOCAL, name: local_name(), rows, total: n }, songs })
+                let _ = news.try_send(.List { list: List { uri: LOCAL, name: local_name(), rows, total: n }, songs: songs.clone() })
+                // Emit native `.m3u` / `.m3u8` playlists using already-scanned song metadata (+ `#EXTINF` fallback).
+                for m3u_path in m3us {
+                    let text = (try std.sys.Fs.read_text(m3u_path)).ok() ?? continue
+                    let pdir = (try std.path.parent(m3u_path)).ok() ?? "."
+                    let prows: Vec<Row> = []
+                    let psongs: Vec<Song> = []
+                    let ext_ms: u64 = 0
+                    let ext_by = ""
+                    let ext_title = ""
+                    for raw in text.lines() {
+                        let ln = raw.replace("\r", "").trim()
+                        if ln.is_empty() { continue }
+                        if ln.starts_with("#EXTINF:") {
+                            let (ms, by, title) = parse_extinf(ln)
+                            ext_ms = ms
+                            ext_by = by
+                            ext_title = title
+                            continue
+                        }
+                        if ln.starts_with("#") { continue }
+                        let target = if ln.starts_with("/") { clean_path(ln) } else { clean_path(std.path.join(pdir, ln)) }
+                        if by_path.get_cloned(target) is .Some(idx) {
+                            let base = songs[idx.to_u64()].clone()
+                            let s = Song {
+                                name: if !ext_title.is_empty() && (base.name.is_empty() || base.name.ends_with(" feat")) { ext_title.clone() } else { base.name },
+                                by: if !ext_by.is_empty() && base.by.is_empty() { ext_by.clone() } else { base.by },
+                                ms: if base.ms == 0 { ext_ms } else { base.ms },
+                                ..base
+                            }
+                            let p_idx = psongs.len().to_u32()
+                            prows.push(Row { song: p_idx, mark: s.uri.clone() })
+                            psongs.push(s)
+                        }
+                        ext_ms = 0
+                        ext_by = ""
+                        ext_title = ""
+                    }
+                    if !prows.is_empty() {
+                        let pn = prows.len()
+                        let _ = news.try_send(.List {
+                            list: List { uri: "$LOCAL_LIST$m3u_path", name: m3u_stem(m3u_path), by: "Local playlist", made: true, rows: prows, total: pn },
+                            songs: psongs,
+                        })
+                    }
+                }
             }
         }
 }

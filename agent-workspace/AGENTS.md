@@ -7,9 +7,10 @@ secondary skills, local-only downloads, playlist building, taste memory, and saf
 
 ## Core antify DJ Law (Always Enforced)
 
-1. **Read the taste profile BEFORE recommending.** Always read `./taste/profile.md`
-   and `./taste/feedback.md` before suggesting tracks, answering taste questions, or
-   building playlists.
+1. **Read the taste profile & play stats BEFORE recommending.** Always read
+   `./taste/profile.md`, `./taste/feedback.md`, and `./taste/plays.tsv` (when present)
+   before suggesting tracks, answering taste questions, or building playlists.
+   Treat `./taste/plays.tsv` as **read-only** — the antify player maintains it atomically.
 2. **Update after feedback or stated taste.** Whenever the user shares likes,
    dislikes, skips, constraints, or new requests, update `./taste/profile.md` and
    (for track/playlist feedback) `./taste/feedback.md` concisely — preserving all
@@ -36,10 +37,10 @@ Route every request through this table and **explicitly read** the relevant seco
 
 | Request Type | Secondary Skill(s) to Read | Antify Override |
 | --- | --- | --- |
-| **Taste questions / profiling / discovery / "what do I like?"** | `skills/true-taste-playlists/SKILL.md` (`references/interview.md`, `references/sources.md`, `scripts/sideways.py` for MusicBrainz sideways discovery) | Local `taste/profile.md` + `taste/feedback.md`; no Spotify connector required. |
-| **Playlist jobs (focus, run, gym, workout, night drive, commute, evening)** | `skills/true-taste-playlists/SKILL.md` + `references/playlist-rules.md`; also `skills/robertdhawley-spotify-dj/SKILL.md` (mood/tempo arc: opener/build/peak/cooldown, check-in tone) and `skills/rachittshah-spotify-dj/SKILL.md` (LLM-recsys: propose ~20 fitting real tracks not already present, unless capped; report resolved vs unresolved) | Skip Spotify MCP/API creation steps; write `taste/playlists/<date>-<slug>.txt` and (if audio is present/downloaded) `$LIBRARY_DIR/playlists/<Name>/<Name>.m3u`. |
-| **Feedback (like / fire / skip / too slow / bad sound / off-rhythm)** | `skills/true-taste-playlists/SKILL.md` + `references/feedback.md` | One skip != dead artist. Log verdicts in `taste/feedback.md`, promote rules slowly, update `taste/profile.md`, report 2 conclusions & what changes next. |
-| **Download requests** | **Download rules below (§1–§11)** (yt-dlp, metadata-first, verification, ID3v2.3 tags, cover, LRCLIB) | Strict local library sandbox (`$LIBRARY_DIR`), `loudnorm` off by default, >20 tracks / >500 MB confirmation gate. |
+| **Taste questions / profiling / discovery / "what do I like?"** | `skills/true-taste-playlists/SKILL.md` (`references/interview.md`, `references/sources.md`, `scripts/sideways.py` for MusicBrainz sideways discovery) | Local `taste/profile.md` + `taste/feedback.md` + `taste/plays.tsv`; no Spotify connector required. |
+| **Playlist jobs (focus, run, gym, workout, night drive, commute, evening)** | `skills/true-taste-playlists/SKILL.md` + `references/playlist-rules.md`; also `skills/robertdhawley-spotify-dj/SKILL.md` (mood/tempo arc: opener/build/peak/cooldown, check-in tone) and `skills/rachittshah-spotify-dj/SKILL.md` (LLM-recsys: propose ~20 fitting real tracks not already present, unless capped; report resolved vs unresolved) | Always incorporate `taste/plays.tsv` signals (anchors, 0-play rotation, high-skip avoidance, recency cooldown). Skip Spotify MCP/API creation steps; write `taste/playlists/<date>-<slug>.txt` and (if audio is present/downloaded) `$LIBRARY_DIR/playlists/<Name>/<Name>.m3u`. |
+| **Feedback (like / fire / skip / too slow / bad sound / off-rhythm)** | `skills/true-taste-playlists/SKILL.md` + `references/feedback.md` | Cross-check `taste/plays.tsv` skip/play counts. One skip != dead artist. Log verdicts in `taste/feedback.md`, promote rules slowly, update `taste/profile.md`, report 2 conclusions & what changes next. |
+| **Download requests** | **Fast batch downloader (`../scripts/antify-dl.py`) + Download rules below (§1–§11)** | Download immediately inside `$LIBRARY_DIR` (including 20–100 tracks!) using `antify-dl.py`, `loudnorm` off by default. |
 
 For **skipped / unlicenced references** (not vendored), see `skills/REFERENCES.md`
 (`dougsparling/spdj` unlicenced concept notes; `minimax-music-playlist` skipped).
@@ -49,8 +50,10 @@ For **skipped / unlicenced references** (not vendored), see `skills/REFERENCES.m
 - **Library root:** Use `$ANTIFY_LIBRARY_DIR` if set; otherwise `./library`
   relative to this workspace (`agent-workspace/library/` for local testing).
   On an installed user desktop, the recommended XDG path is `~/Music/antify`.
-- **Taste memory:** `./taste/profile.md`, `./taste/feedback.md`,
-  `./taste/playlists/` (note: `./taste.md` is a pointer stub).
+- **Taste memory & play stats:** `./taste/profile.md`, `./taste/feedback.md`,
+  `./taste/plays.tsv` (tab-separated, written atomically by the antify player:
+  `plays\tskips\tlast_played_epoch\tartist\ttitle\turi`, sorted by plays desc),
+  and `./taste/playlists/` (note: `./taste.md` is a pointer stub).
 - **Tools expected:** `yt-dlp`, `ffmpeg`, `ffprobe`, `curl`, `python3`.
   Optional: `fpcalc` (Chromaprint/AcoustID) — check availability before calling.
   On this box, `yt-dlp` may live at `~/.local/bin/yt-dlp` (ensure `~/.local/bin`
@@ -65,9 +68,19 @@ For **skipped / unlicenced references** (not vendored), see `skills/REFERENCES.m
    and clean up temp files after verifying).
 2. **Never delete user files.** Never remove or overwrite existing tracks, playlists,
    or user edits. If a track already exists, skip it and report it.
-3. **Confirm before large batches.** Before downloading **more than 20 tracks** OR
-   an estimated **more than 500 MB**, stop and ask the user for explicit confirmation
-   with track count, estimated size, and playlist target.
+3. **Download immediately when the user asks for tracks/playlists — NO `>20` gate.**
+   Whenever the user asks to download, make, or "OK" a playlist (e.g., 10, 30, or 50
+   tracks), **do NOT stop and ask for confirmation at 20 tracks.** Run the fast
+   parallel batch downloader directly:
+   ```bash
+   python3 ../scripts/antify-dl.py --file "./taste/playlists/<sheet>.txt" --playlist "<PlaylistName>"
+   ```
+   (or `--track "Artist - Title"` for individual tracks). Only ask for confirmation
+   before massive batches of **more than 100 tracks** OR **more than 2 GB**.
+   If `yt-dlp` fails on an individual track, `antify-dl.py` automatically falls back
+   to SoundCloud and verifies every file with `ffprobe`, tags ID3v2.3 + cover art,
+   fetches LRCLIB `.lrc` lyrics, and writes the `.m3u` playlist. Report honestly
+   which tracks succeeded, skipped, or failed.
 4. **Never download audio from Spotify.** Metadata only (when accessible).
 5. **No credentials in logs or files.** Never print or commit API keys, cookies, or
    tokens.
@@ -169,12 +182,27 @@ If all sources fail, mark the track failed honestly with what was tried.
 - Save audio playlists to `$LIBRARY_DIR/playlists/<PlaylistName>/<PlaylistName>.m3u`
   (`#EXTM3U`, `#EXTINF:<seconds>,<Artist> - <Title>`, relative paths to existing
   files inside `$LIBRARY_DIR`).
-- For pasted Spotify/YouTube links: metadata only for Spotify, dedupe first, check
-  >20 tracks / >500 MB gate, output Found / Missing / Uncertain report.
+- For pasted Spotify/YouTube links: metadata only for Spotify, dedupe first, run
+  `python3 ../scripts/antify-dl.py`, output Found / Missing / Uncertain report.
 
-## 10. Taste Profile & Sideways Discovery
+## 10. Taste Profile, Play Counts (`plays.tsv`) & Sideways Discovery
 
-- Use `taste/profile.md` + `taste/feedback.md` as single source of truth.
+- Use `taste/profile.md` + `taste/feedback.md` + `taste/plays.tsv` as single source of truth.
+- **Play-count signals (`./taste/plays.tsv`, read-only — never overwrite from the agent):**
+  - Format: `plays\tskips\tlast_played_epoch\tartist\ttitle\turi` (epoch in Unix seconds;
+    a play counts after `min(30s, 50% of duration)` of actual listening or natural track end;
+    a skip counts on a manual switch between `3s` and `30s` before a play is counted).
+  - Quick inspection: read the file directly (or `tail -n +2 taste/plays.tsv | sort -t$'\t' -k1 -nr | head -n 30`).
+    If it only has the header row, note briefly that no listening stats are recorded yet.
+  - **When curating playlists, apply all four signals:**
+    1. **Anchors (high plays, low skips):** Treat tracks with high `plays` and few `skips`
+       as proven favorites for openers, transitions, or peak energy — pick a few, don't dump all of them every time.
+    2. **Fresh / 0-play rotation:** Rotate owned library tracks missing from `plays.tsv`
+       (or with `plays == 0`) into mixes so unplayed downloads actually get discovered.
+    3. **Avoid high-skip tracks:** Deprioritize tracks with `skips >= 2 && skips > plays`
+       (do not auto-ban the artist — one or two skips may just be wrong context/job).
+    4. **Respect recency (no stale repeats):** Check `last_played_epoch` against the
+       current time; avoid repeating tracks played within the last ~24–48 h unless the user asks for favorites/repeats.
 - For sideways discovery (producers, members, side projects, labels, scenes), run
   `python3 skills/true-taste-playlists/scripts/sideways.py "<artist>" --deep`
   when helpful (uses MusicBrainz API; polite rate limit, honors proxy env).
@@ -184,13 +212,13 @@ If all sources fail, mark the track failed honestly with what was tried.
 ## 11. Queue Prefetching
 
 - Only prefetch when explicitly asked for a listening session. Never autonomously
-  in the background. Honor quota and >20 tracks / >500 MB gate.
+  in the background. Honor quota and >100 tracks / >2 GB gate.
 
 ## Output Format
 
 Concise, scannable, honest:
 - Skills used (`AGENTS.md` / `SKILL.md` + which secondary skill(s) read)
-- Taste profile read & update summary (`taste/profile.md` / `taste/feedback.md`)
+- Taste profile & play-stats summary (`taste/profile.md` / `taste/feedback.md` / `taste/plays.tsv` — note top anchors, 0-play picks, skipped/recent avoidances, or "no plays recorded yet")
 - Playlist/tracks with a **one-line reason per track** (marking owned/reused vs new,
   plus any artist disambiguation)
 - For downloads: exact saved path, source URL, why this version, duration delta,

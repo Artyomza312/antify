@@ -16,7 +16,7 @@ fn draw_stage(mut v: ui.View<Msg>, look: Look, s: State) {
         }
         if !s.looks.trouble.is_empty() {
             v.col("bad", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
-                v.row("p", ui.Box { w: .Hug, pad: ui.Insets.xy(20.0, 12.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(0x0a0708, 0.88)) }) }) { v => v.text("t", s.looks.trouble, v.style(ui.Style { color: .Some(ink(BRIGHT)), font: ui.Font.aligned(15.5, MEDIUM, .Center) })) }
+                v.row("p", ui.Box { w: .Hug, pad: ui.Insets.xy(20.0, 12.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(BACK, 0.88)) }) }) { v => v.text("t", s.looks.trouble, v.style(ui.Style { color: .Some(ink(BRIGHT)), font: ui.Font.aligned(15.5, MEDIUM, .Center) })) }
             }
         }
         if shown > 0.01 { draw_stage_over(mut v, look, s, shown) }
@@ -38,14 +38,14 @@ fn draw_stage_over(mut v: ui.View<Msg>, look: Look, s: State, shown: f32) {
                         cover(mut v, look, "c", song.cover, song.album, 84.0, 8.0)
                         v.col("w", ui.Box { gap: 0.0 }) { v =>
                             v.text_box("t", song.name, .Fill, px(68.0), v.style(type_of(52.0 * look.title, TITLES, 0xffffff)))
-                            line(mut v, "b", song.by, .Fill, type_of(17.0, MEDIUM, 0xd9cfd0))
+                            line(mut v, "b", song.by, .Fill, type_of(17.0, MEDIUM, TEXT_SOFT))
                         }
                     }
                 }
                 draw_vein(mut v, look, s, s.w)
                 v.row("deeds", ui.Box { h: px(72.0), align: .Center, pad: ui.Insets { left: 30.0, top: 0.0, right: 30.0, bottom: 8.0 } }) { v =>
                     v.row("left", ui.Box { gap: 4.0, align: .Center }) { v =>
-                        if s.song_now() is .Some(song) { v.text_box("time", "${clock(s.play.at_ms)} / ${clock(song.ms)}", px(126.0), px(21.0), v.style(type_of(14.0, DIGITS, 0xc9bfc1))) }
+                        if s.song_now() is .Some(song) { v.text_box("time", "${clock(s.play.at_ms)} / ${clock(song.ms)}", px(126.0), px(21.0), v.style(type_of(14.0, DIGITS, TEXT_SOFT))) }
                     }
                     draw_transport(mut v, look, s, 46.0)
                     v.row("right", ui.Box { gap: 6.0, align: .Center, justify: .End }) { v =>
@@ -77,8 +77,8 @@ fn draw_look_panel(mut v: ui.View<Msg>, s: State) {
                 let on = i == s.looks.at
                 v.row_ix(i, ui.Box { h: px(40.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(if on { ink(BLOOD) } else { ui.Color.clear() }), hover_bg: .Some(if on { ink(BLOOD) } else { white(0.07) }) }) }) { v =>
                     v.on_click(.Look(i))
-                    line(mut v, "n", s.looks.all[i].name, .Fill, type_of(15.5, HALF, 0xffffff))
-                    if s.looks.all[i].own { v.text("o", "yours", v.style(type_of(13.0, MEDIUM, if on { 0xffffff } else { FAINT }))) }
+                    line(mut v, "n", s.looks.all[i].name, .Fill, type_of(15.5, HALF, if on { ON_ACCENT } else { TEXT }))
+                    if s.looks.all[i].own { v.text("o", "yours", v.style(type_of(13.0, MEDIUM, if on { ON_ACCENT } else { FAINT }))) }
                     if !s.looks.all[i].trouble.is_empty() { symbol(mut v, s.way(), "bad", "exclamationmark.triangle.fill", 16.0, 12.0, 2, ink(0xffb23e)) }
                 }
             }
@@ -89,14 +89,14 @@ fn draw_look_panel(mut v: ui.View<Msg>, s: State) {
                 if !k.options.is_empty() {
                     let at = std.num.min(std.f32.max(now, 0.0).to_u64(), k.options.len() - 1)
                     v.row_at("s", i, ui.Box { h: px(46.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { v =>
-                        line(mut v, "l", k.label, .Fill, type_of(14.0, MEDIUM, 0xd9cfd0))
+                        line(mut v, "l", k.label, .Fill, type_of(14.0, MEDIUM, TEXT_SOFT))
                         pill_small(mut v, "o", k.options[at], .Slide { name: k.name.clone(), to: ((at + 1) % k.options.len()).to_f32() })
                     }
                     continue
                 }
                 v.col_at("s", i, ui.Box { h: px(46.0), pad: ui.Insets.xy(4.0, 0.0) }) { v =>
                     v.row("w", ui.Box { h: px(20.0), align: .Center }) { v =>
-                        line(mut v, "l", k.label, .Fill, type_of(14.0, MEDIUM, 0xd9cfd0))
+                        line(mut v, "l", k.label, .Fill, type_of(14.0, MEDIUM, TEXT_SOFT))
                         v.text("n", decimals(now), v.style(type_of(13.0, DIGITS, FAINT)))
                     }
                     slider(mut v, s.way(), "k", k.label, (now - k.min) / std.f32.max(k.max - k.min, 0.0001), 304.0) { r => .Slide { name: k.name.clone(), to: k.min + r * (k.max - k.min) } }

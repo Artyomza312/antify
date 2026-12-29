@@ -86,12 +86,16 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Toggle => s.toggle(mut cmds)
         .Next => s.skip(true, mut cmds)
         .Previous => {
-            if s.play.at_ms > 3000 || s.queue.past.is_empty() { s.seek(0) } else if s.queue.back() is .Some(e) { s.start(e, mut cmds) }
+            if s.play.at_ms > 3000 || s.queue.past.is_empty() { s.seek(0) } else if s.queue.back() is .Some(e) {
+                s.record_skip_if_early()
+                s.start(e, mut cmds)
+            }
         }
         .Seek(x) => {
             s.play.held = .None
-            if s.song_now() is .Some(n) { s.seek((x.to_f64() * n.ms.to_f64()).to_u64()) }
+            if s.song_now() is .Some(n) { s.seek((std.f32.clamp(x, 0.0, 1.0).to_f64() * n.ms.to_f64()).to_u64()) }
         }
+        .SeekCancel => s.play.held = .None
         .SeekBy(sec) => if s.song_now() is .Some(n) {
             let to = std.num.clamp(s.play.at_ms.to_i64() + sec * 1000, 0, n.ms.to_i64())
             s.seek(to.to_u64())
@@ -235,7 +239,7 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             if n > 0 { s.choose_look((s.looks.at + (if up { 1 } else { n - 1 })) % n) }
             s.wake(mut cmds)
         }
-        .Slide { name, to } => if name == "vein" { s.play.held = .Some(to) } else if s.looks.at < s.looks.all.len() {
+        .Slide { name, to } => if name == "vein" { s.play.held = .Some(std.f32.clamp(to, 0.0, 1.0)) } else if s.looks.at < s.looks.all.len() {
             s.looks.set.insert("${s.looks.all[s.looks.at].id}/$name", to)
         }
         .LookReset => if s.looks.at < s.looks.all.len() {
@@ -373,8 +377,14 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .NewListOf(which) => s.ask_name(which, mut cmds)
         .AddSongs { list, songs: which } => s.add_to(list, which, mut cmds)
         .PlaySong(n) => {
+            s.record_skip_if_early()
             s.queue.start("", "", [n], .Some(0))
             if s.queue.now is .Some(e) { s.start(e, mut cmds) }
+        }
+        .QueueSong(n) => {
+            s.queue.add([n])
+            s.prepare()
+            s.say("Added to queue", .Plain, mut cmds)
         }
         .SearchFor(t) => {
             s.query = t
@@ -410,7 +420,10 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.asks.push(.SignOut)
         }
         .Hush(id) => s.toasts.retain { t => t.id != id }
-        .Line(key) => if s.queue.jump(key) is .Some(e) { s.start(e, mut cmds) }
+        .Line(key) => if s.queue.jump(key) is .Some(e) {
+            s.record_skip_if_early()
+            s.start(e, mut cmds)
+        }
         .SignIn => {
             s.no_entry = ""
             s.guest = false
@@ -457,15 +470,26 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.chat.draft = ""
             s.chat.error = ""
             s.chat.busy = true
+            s.chat.live_text = "Starting agy…"
+            s.chat.started_ms = s.today_ms
+            s.chat.poll_due = false
             s.chat.turns.push(ChatTurn { from_user: true, text: prompt.clone() })
-            s.chat_asks.push(.Ask { prompt, new_session })
+            s.chat_asks.push(.Ask { prompt, new_session, live_file: s.chat.live_file.clone() })
+        }
+        .ChatPoll => {
+            if s.chat.busy && !s.chat.live_file.is_empty() {
+                s.chat.poll_due = true
+            }
         }
         .ChatNew => {
             s.chat.turns = []
             s.chat.error = ""
             s.chat.draft = ""
+            s.chat.live_text = ""
+            s.chat.started_ms = 0
+            s.chat.poll_due = false
             s.chat.new_next = true
-            s.say("Next message will start a fresh agy session", .Plain, mut cmds)
+            s.say(s.tr("Next message will start a fresh agy session", "پیام بعدی یک گفتگوی تازه با agy شروع می‌کند"), .Plain, mut cmds)
         }
         .ChatScanLibrary => {
             let dir = if s.chat.library_dir.is_empty() { "agent-workspace/library" } else { s.chat.library_dir.clone() }
@@ -474,7 +498,12 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.stirs += 1
             }
             s.asks.push(.Folders(s.folders.clone()))
-            s.say("Scanning $dir", .Plain, mut cmds)
+            s.say(s.tr("Scanning $dir", "در حال اسکن $dir"), .Plain, mut cmds)
+        }
+        .SetLang(lang) => {
+            s.lang = lang
+            s.stirs += 1
+            s.say(if lang is .Fa { "زبان روی فارسی تنظیم شد" } else { "Language set to English" }, .Plain, mut cmds)
         }
     }
 }
@@ -518,7 +547,7 @@ priv fn State.show(mut s: State, move p: Place) {
     if p is .Settings { s.asks.push(.Kept { clear: false }) }
     if p is .Chat && !s.chat.checked { s.chat_asks.push(.Check) }
     // The folders are looked through again each time their page is opened.
-    if p is .List(u) { if u.is_empty() { return } else if u.starts_with(LIKED_BY) {} else if u == LOCAL { s.asks.push(.Folders(s.folders.clone())) } else { s.asks.push(.List(u.clone())) } }
+    if p is .List(u) { if u.is_empty() { return } else if u.starts_with(LIKED_BY) || u.starts_with(LOCAL_LIST) {} else if u == LOCAL { s.asks.push(.Folders(s.folders.clone())) } else { s.asks.push(.List(u.clone())) } }
     if p is .Shelf { of, name } {
         // An artist's page has only the first of them.
         let some = if s.lib.list(of) is .Some(l) { l.shelves.any({ x => x.name == name && x.cards.len() >= ON_PAGE }) } else { false }
@@ -654,13 +683,15 @@ priv fn State.start(mut s: State, e: Entry, mut cmds: ui.Cmds<Msg>) {
     s.took_ms = 0
     s.play = Play { song: .Some(e.song), on: true, loading: true }
     s.halt = .None
-    s.orders.push(.Play { ticket: s.playing, uri, from_ms: 0, paused: false })
+    s.orders.push(.Play { ticket: s.playing, uri: uri.clone(), from_ms: 0, paused: false })
+    s.begin_play_session(uri)
     s.want_words()
     s.prepare()
 }
 
 /// Goes on to the next song that can be played.
 fn State.skip(mut s: State, asked: bool, mut cmds: ui.Cmds<Msg>) {
+    if asked { s.record_skip_if_early() } else { s.finish_track_play() }
     for _ in 0..s.queue.len() + s.queue.context.len() + 1 {
         let .Some(e) = s.queue.next(asked) else {
             s.play.on = false
@@ -760,7 +791,12 @@ pub fn place_of_loudness(gain: f32) -> f32 {
 /// for stays, or a click on the line would jump there, back and there again.
 pub fn State.place_told(mut s: State, n: Now, sent: u64, t: u64) {
     if n.nth != sent || !s.orders.is_empty() || n.ticket != s.playing || s.playing == 0 || s.play.loading { return }
-    s.play.at_ms = n.ms + n.since(t) / 1_000_000
+    let now_ms = n.ms + n.since(t) / 1_000_000
+    let old_ms = s.play.at_ms
+    s.play.at_ms = now_ms
+    if s.play.on && now_ms > old_ms && now_ms - old_ms <= 2_000 {
+        s.track_play_progress(now_ms - old_ms)
+    }
 }
 
 pub fn State.tell_volume(mut s: State) { s.orders.push(.Volume(if s.muted { 0.0 } else { loudness(s.volume) })) }
@@ -795,6 +831,7 @@ priv fn State.play_list(mut s: State, uri: str, at: Option<u64>, mixed: bool, mu
     s.when_here = .None
     s.lib.played(uri, s.today_ms)
     if mixed { s.queue.shuffle = true }
+    s.record_skip_if_early()
     s.queue.start(uri, name, songs, from)
     if s.queue.now is .Some(e) {
         // From the start of a list the first song that can be played begins; a chosen one says why it can't.
@@ -960,6 +997,7 @@ priv fn State.open(mut s: State, on: Spot, mut cmds: ui.Cmds<Msg>) {
             if s.place is .Search {
                 let all = s.found.songs.clone()
                 s.remember_search()
+                s.record_skip_if_early()
                 s.queue.start("search", "", all, .Some(i))
                 if s.queue.now is .Some(e) { s.start(e, mut cmds) }
             } else if s.open_list() is .Some(l) {
@@ -979,7 +1017,10 @@ priv fn State.open(mut s: State, on: Spot, mut cmds: ui.Cmds<Msg>) {
             if s.place is .Search { s.remember_search() }
             s.go(.List(uri.clone()))
         }
-        .Line(key) => if s.queue.jump(key) is .Some(e) { s.start(e, mut cmds) }
+        .Line(key) => if s.queue.jump(key) is .Some(e) {
+            s.record_skip_if_early()
+            s.start(e, mut cmds)
+        }
         .Now | .Nothing => {}
     }
 }
@@ -1034,8 +1075,9 @@ priv fn State.right_click(mut s: State, move on: Spot, x: f32, y: f32) {
         } }
         if pin is .Some(c) { items.push(c.clone()) }
         let sort = sort_of(d.list)
+        let is_m3u = d.list.starts_with(LOCAL_LIST)
         if sort is .Show { items.push(Choice { label: if have { "Remove from your library" } else { "Add to your library" }, symbol: if have { "minus.circle" } else { "plus.circle" }, act: .Follow, line: true }) }
-        if sort is .Playlist | .Album | .Artist {
+        if !is_m3u && (sort is .Playlist | .Album | .Artist) {
             if mine {
                 items.push(Choice { label: "Edit details", symbol: "pencil", act: .Rename, line: true })
             } else {
@@ -1051,7 +1093,7 @@ priv fn State.right_click(mut s: State, move on: Spot, x: f32, y: f32) {
         let liked = s.lib.liked.contains(d.songs[0])
         if !local { items.push(Choice { label: "Add to playlist", symbol: "plus", act: .AddTo, more: true }) }
         if on is .Row(_) && s.open_list() is .Some(l) && l.can_edit && l.uri != LIKED { items.push(Choice { label: "Remove from this playlist", symbol: "minus.circle", act: .Remove, keys: if std.os.target() is .Linux { "Del" } else { "⌫" } }) }
-        if !local { items.push(Choice { label: if liked { "Remove from Liked Songs" } else { "Save to Liked Songs" }, symbol: if liked { "heart.slash" } else { "heart" }, act: .Like }) }
+        items.push(Choice { label: if liked { "Remove from Liked Songs" } else { "Save to Liked Songs" }, symbol: if liked { "heart.slash" } else { "heart" }, act: .Like })
         if !(on is .Now) {
             items.push(Choice { label: "Play next", symbol: "text.line.first.and.arrowtriangle.forward", act: .PlayNext })
             items.push(Choice { label: "Add to queue", symbol: "text.append", act: .InLine })
@@ -1112,7 +1154,17 @@ priv fn State.act(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) {
         .ArtistNo(i) => if m.songs.len() > 0 && i < s.lib.songs.get(m.songs[0]).by_uris.len() { s.go(.List(s.lib.songs.get(m.songs[0]).by_uris[i].clone())) }
         .Remove => if s.open_list() is .Some(l) {
             let uri = l.uri.clone()
-            s.change(.Remove { list: uri, marks: m.marks.clone() }, "Removed ${songs(m.marks.len())}", mut cmds)
+            let locals = [mk.clone() for mk in m.marks if mk.starts_with("file:")]
+            let remote = [mk.clone() for mk in m.marks if !mk.starts_with("file:")]
+            if uri == LIKED && !locals.is_empty() {
+                s.local_liked.retain { u => !locals.contains(u) }
+                s.stirs += 1
+                s.apply_local_liked()
+                if remote.is_empty() { s.say("Removed ${songs(locals.len())}", .Plain, mut cmds) }
+            }
+            if !remote.is_empty() {
+                s.change(.Remove { list: uri, marks: remote.clone() }, "Removed ${songs(remote.len())}", mut cmds)
+            }
             s.sel = Set.new()
         }
         .Album => if m.songs.len() > 0 { s.go(.List(s.lib.songs.get(m.songs[0]).album_uri.clone())) }
@@ -1126,7 +1178,10 @@ priv fn State.act(mut s: State, a: Act, mut cmds: ui.Cmds<Msg>) {
             s.wishes.push(.Copy(link_of(uri)))
             s.say("Copied the link", .Plain, mut cmds)
         }
-        .Reveal => if m.songs.len() > 0 { s.wishes.push(.Reveal(s.lib.songs.get(m.songs[0]).uri.replace("file:", ""))) }
+        .Reveal => if m.songs.len() > 0 {
+            let u = s.lib.songs.get(m.songs[0]).uri.clone()
+            s.wishes.push(.Reveal(if u.starts_with("file:") { u[5..].clone() } else { u }))
+        }
         .Rename => {
             let name = s.name_of(m.uri)
             let about = if s.lib.list(m.uri) is .Some(l) { l.about.clone() } else { "" }
@@ -1303,19 +1358,64 @@ priv fn State.add_at(mut s: State, uri: str, which: Vec<u32>, before: str, mut c
     s.change(.Add { list: uri.clone(), rows, before: before.clone() }, "Added ${songs(n)}", mut cmds)
 }
 
+/// Keeps `s.lib.lists[LIKED]` and `s.lib.liked` in sync with `s.local_liked` (local tracks first, never sent to Spotify).
+pub fn State.apply_local_liked(mut s: State) {
+    let existing = if s.lib.list(LIKED) is .Some(l) { l.to_owned() } else { List { uri: LIKED, name: "Liked Songs", by: "you", can_edit: true } }
+    let seen: Set<u32> = Set.new()
+    let rows: Vec<Row> = []
+    for u in s.local_liked {
+        if s.lib.songs.find(u) is .Some(n) && !seen.contains(n) {
+            seen.insert(n)
+            rows.push(Row { song: n, mark: u.clone(), added_ms: s.today_ms })
+        }
+    }
+    for r in existing.rows {
+        if !s.lib.songs.get(r.song).is_local() && !seen.contains(r.song) {
+            seen.insert(r.song)
+            rows.push(r.clone())
+        }
+    }
+    let total = rows.len()
+    s.lib.fresh(List { rows, total, can_edit: true, ..existing })
+    for i in 0..s.lib.side.len() {
+        if s.lib.side[i].uri == LIKED { s.lib.side[i].length = total }
+    }
+    if s.place.key() == LIKED { s.sift() }
+}
+
 /// Likes songs, or takes the like back when the first of them has it.
+/// Local (`file:`) tracks are stored in `s.local_liked` and never sent to Spotify.
 priv fn State.like(mut s: State, which: Vec<u32>, mut cmds: ui.Cmds<Msg>) {
-    let real = [n for n in which if !s.lib.songs.get(n).is_local()]
-    if real.is_empty() { return }
-    if s.lib.list(LIKED) is .None { s.lib.fresh(List { uri: LIKED, name: "Liked Songs", can_edit: true }) }
-    if s.lib.liked.contains(real[0]) {
-        let marks: Vec<str> = []
-        if s.lib.list(LIKED) is .Some(l) { for r in l.rows { if real.contains(r.song) { marks.push(r.mark.clone()) } } }
-        s.change(.Remove { list: LIKED, marks }, "Removed from Liked Songs", mut cmds)
-    } else {
-        let rows = [Row { song: n, mark: s.lib.songs.get(n).uri.clone(), added_ms: s.today_ms } for n in real if !s.lib.liked.contains(n)]
-        let first = if s.lib.list(LIKED) is .Some(l) && l.rows.len() > 0 { l.rows[0].mark.clone() } else { "" }
-        s.change(.Add { list: LIKED, rows, before: first }, "Added to Liked Songs", mut cmds)
+    if which.is_empty() { return }
+    let unliking = s.lib.liked.contains(which[0])
+    let locals: Vec<u32> = [n for n in which if s.lib.songs.get(n).is_local()]
+    let remote: Vec<u32> = [n for n in which if !s.lib.songs.get(n).is_local()]
+    if !locals.is_empty() {
+        let uris = [s.lib.songs.get(n).uri.clone() for n in locals]
+        if unliking {
+            s.local_liked.retain { u => !uris.contains(u) }
+        } else {
+            for u in uris {
+                if !s.local_liked.contains(u) { s.local_liked.insert(0, u.clone()) ?? {} }
+            }
+        }
+        s.stirs += 1
+        s.apply_local_liked()
+        if remote.is_empty() {
+            s.say(if unliking { "Removed from Liked Songs" } else { "Added to Liked Songs" }, .Plain, mut cmds)
+        }
+    }
+    if !remote.is_empty() {
+        if s.lib.list(LIKED) is .None { s.lib.fresh(List { uri: LIKED, name: "Liked Songs", can_edit: true }) }
+        if unliking {
+            let marks: Vec<str> = []
+            if s.lib.list(LIKED) is .Some(l) { for r in l.rows { if remote.contains(r.song) { marks.push(r.mark.clone()) } } }
+            s.change(.Remove { list: LIKED, marks }, "Removed from Liked Songs", mut cmds)
+        } else {
+            let rows = [Row { song: n, mark: s.lib.songs.get(n).uri.clone(), added_ms: s.today_ms } for n in remote if !s.lib.liked.contains(n)]
+            let first = if s.lib.list(LIKED) is .Some(l) && l.rows.len() > 0 { l.rows[0].mark.clone() } else { "" }
+            s.change(.Add { list: LIKED, rows, before: first }, "Added to Liked Songs", mut cmds)
+        }
     }
     // The list of an artist's liked songs keeps one that was just unliked, as long as it is open.
     if s.place is .List(u) && sort_of(u) is .Artist { s.liked_fresh() }
@@ -1328,8 +1428,18 @@ priv fn State.remove_chosen(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let uri = l.uri.clone()
     let marks = [r.mark.clone() for r in l.rows if s.sel.contains(r.mark)]
     if marks.is_empty() { return }
-    let n = marks.len()
-    s.change(.Remove { list: uri, marks }, "Removed ${songs(n)}", mut cmds)
+    let locals = [mk.clone() for mk in marks if mk.starts_with("file:")]
+    let remote = [mk.clone() for mk in marks if !mk.starts_with("file:")]
+    if uri == LIKED && !locals.is_empty() {
+        s.local_liked.retain { u => !locals.contains(u) }
+        s.stirs += 1
+        s.apply_local_liked()
+        if remote.is_empty() { s.say("Removed ${songs(locals.len())}", .Plain, mut cmds) }
+    }
+    if !remote.is_empty() {
+        let n = remote.len()
+        s.change(.Remove { list: uri, marks: remote }, "Removed ${songs(n)}", mut cmds)
+    }
     s.sel = Set.new()
 }
 

@@ -73,6 +73,7 @@ pub enum Msg {
     Previous
     Seek(f32)
     SeekBy(i64)
+    SeekCancel
     Volume(f32)
     /// Louder or quieter by so much of the slider.
     VolumeBy(f32)
@@ -161,6 +162,7 @@ pub enum Msg {
     NewListOf(Vec<u32>)
     AddSongs { list: str, songs: Vec<u32> }
     PlaySong(u32)
+    QueueSong(u32)
     SearchFor(str)
     /// Shows all songs that were found, or the first ones again.
     FoundWhole
@@ -183,8 +185,10 @@ pub enum Msg {
     Tick
     ChatDraft(str)
     ChatSend
+    ChatPoll
     ChatNew
     ChatScanLibrary
+    SetLang(Lang)
 }
 
 /// What a menu does with the things it was opened on.
@@ -489,9 +493,23 @@ pub struct State {
     /// Ask AI chat state and outbound requests for the background bridge thread.
     pub chat: ChatState = ChatState {}
     pub chat_asks: Vec<ToChat> = []
+    /// UI language (English by default; switchable in Settings, Arad font supports Persian typing everywhere).
+    pub lang: Lang = .En
     pub undos: Vec<Done> = []
     pub redos: Vec<Done> = []
     pub folders: Vec<str> = []
+    /// Locally liked track URIs (`file:...`), newest first; persisted in `state.json`.
+    pub local_liked: Vec<str> = []
+    /// Lightweight per-song play/skip stats (`agent-workspace/taste/plays.tsv`).
+    pub plays: Map<str, PlayStat> = Map.new()
+    pub plays_by_name: Map<str, str> = Map.new()
+    pub plays_dirty: bool = false
+    pub plays_loaded: bool = false
+    pub plays_rev: u64 = 0
+    pub play_uri: str = ""
+    pub play_counted: bool = false
+    pub play_skipped: bool = false
+    pub play_listened_ms: u64 = 0
     pub ticket: u64 = 1
     /// The playing whose song is in the player, and the one that is loaded to follow it.
     pub playing: u64 = 0
@@ -595,7 +613,10 @@ pub enum News {
     SoloKeyBad
     /// Result from `scripts/antify-ask.sh` (`agy --print`).
     ChatChecked { ok: bool, text: str, bridge: str, library_dir: str }
+    ChatLive(str)
     ChatReply { ok: bool, text: str, error: str }
+    /// Loaded contents of `taste/plays.tsv` (empty string if missing).
+    PlaysLoaded(str)
     /// The made-up library, whole.
     Pretend
 }

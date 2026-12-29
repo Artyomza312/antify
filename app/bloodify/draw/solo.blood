@@ -170,7 +170,7 @@ fn draw_solo(mut v: ui.View<Msg>, look: Look, s: State) {
             v.text_box("t", title, .Fill, px(44.0), v.style(type_of(32.0 * look.title, TITLES, 0xffffff)))
             v.describe_heading()
             v.spacer("b", .Fill, px(8.0))
-            v.text_box("x", text, .Fill, px(if step is .Key { 48.0 } else { 118.0 }), v.style(type_of(15.5, REGULAR, 0xc9bfc1)))
+            v.text_box("x", text, .Fill, px(if step is .Key { 48.0 } else { 118.0 }), v.style(type_of(15.5, REGULAR, TEXT_SOFT)))
             match step {
                 .Key => {
                     v.spacer("k0", .Fill, px(12.0))
@@ -207,7 +207,7 @@ fn draw_solo(mut v: ui.View<Msg>, look: Look, s: State) {
 fn draw_solo_row(mut v: ui.View<Msg>, s: State) {
     let quiet = type_of(14.5, MEDIUM, DIM)
     v.row("solo", ui.Box { h: px(68.0), gap: 16.0, align: .Center }) { v =>
-        setting(mut v, "s", "Spotify's player", if !s.solo.begun { "Plays through Spotify's Soloist, for accounts that can't play here" } else if !s.solo.done { "Not finished yet" } else if s.solo.on { if s.solo.settled is .No { "In use, without visualizers and equalizer" } else { "In use" } } else { "Ready. Bloodify's own player is in use" })
+        setting_t(mut v, s, "s", "Spotify's player", if !s.solo.begun { "Plays through Spotify's Soloist, for accounts that can't play here" } else if !s.solo.done { "Not finished yet" } else if s.solo.on { if s.solo.settled is .No { "In use, without visualizers and equalizer" } else { "In use" } } else { "Ready. Bloodify's own player is in use" })
         if s.solo.begun {
             words_button(mut v, "gone", "Remove", quiet, .SoloRemove)
             if s.solo.done { words_button(mut v, "key", "New key", quiet, .SoloRekey) }

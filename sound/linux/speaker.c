@@ -244,9 +244,11 @@ static void on_pw_process(void *userdata) {
     } else {
         uint64_t at = now_ns();
         struct pw_time pwt;
-        if (pw_stream_get_time_n(s->pw_stream, &pwt, sizeof pwt) == 0 && pwt.rate.denom > 0) {
-            uint64_t delay_ns = (uint64_t)pwt.delay * 1000000000ull *
-                                (uint64_t)pwt.rate.num / (uint64_t)pwt.rate.denom;
+        if (pw_stream_get_time_n(s->pw_stream, &pwt, sizeof pwt) == 0 &&
+            pwt.delay > 0 && pwt.rate.num > 0 && pwt.rate.denom > 0) {
+            __uint128_t num = (__uint128_t)pwt.delay * 1000000000ull * (uint64_t)pwt.rate.num;
+            __uint128_t ns = num / (uint64_t)pwt.rate.denom;
+            uint64_t delay_ns = (ns > (__uint128_t)UINT64_MAX) ? UINT64_MAX : (uint64_t)ns;
             atomic_store_explicit(&s->latency, delay_ns, memory_order_relaxed);
         }
         render(s, dst, n_frames, at);
@@ -395,11 +397,16 @@ int32_t sm_speaker_connect(struct sm_speaker *s) {
         return EIO;
     }
 
-    // Wait briefly for PipeWire stream to leave UNCONNECTED/CONNECTING.
+    // Wait up to 2s for PipeWire stream to leave UNCONNECTED/CONNECTING (loop past CONNECTING wake).
+    struct timespec abstime;
+    pw_thread_loop_get_time(loop, &abstime, 2 * SPA_NSEC_PER_SEC);
     pw_thread_loop_lock(loop);
     int st = atomic_load_explicit(&s->pw_state, memory_order_acquire);
-    if (st == PW_STREAM_STATE_UNCONNECTED || st == PW_STREAM_STATE_CONNECTING) {
-        (void)pw_thread_loop_timed_wait(loop, 1);
+    while (st == PW_STREAM_STATE_UNCONNECTED || st == PW_STREAM_STATE_CONNECTING) {
+        if (pw_thread_loop_timed_wait_full(loop, &abstime) < 0) {
+            st = atomic_load_explicit(&s->pw_state, memory_order_acquire);
+            break;
+        }
         st = atomic_load_explicit(&s->pw_state, memory_order_acquire);
     }
     pw_thread_loop_unlock(loop);
@@ -440,6 +447,7 @@ void sm_speaker_play(struct sm_speaker *s, bool on) {
 }
 
 void sm_speaker_flush(struct sm_speaker *s) {
+    s->last = UINT64_MAX;
     atomic_store_explicit(&s->flushed, atomic_load_explicit(&s->written, memory_order_relaxed), memory_order_release);
 }
 

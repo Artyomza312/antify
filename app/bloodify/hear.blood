@@ -11,8 +11,9 @@ priv fn State.settle_rows(mut s: State, rows: Vec<Row>, songs: Vec<Song>) -> Vec
 pub fn State.side_here(mut s: State, move side: Vec<Side>) {
     side.retain { x => x.uri == LIKED || !x.cover.contains("/liked-songs/") }
     for x in mut side { x.name = migrate_local_name(x.uri, x.name) }
-    if !(s.who is .Guest) && !side.any({ x => x.uri == LIKED }) { side.insert(0, Side { uri: LIKED, name: "Liked Songs", cover: LIKED, mine: true, pinned: 1 }) ?? {} }
+    if !side.any({ x => x.uri == LIKED }) { side.insert(0, Side { uri: LIKED, name: "Liked Songs", cover: LIKED, mine: true, pinned: 1 }) ?? {} }
     if !side.any({ x => x.uri == LOCAL }) { side.push(Side { uri: LOCAL, name: local_name(), cover: LOCAL }) }
+    for o in s.lib.side { if o.uri.starts_with(LOCAL_LIST) && !side.any({ x => x.uri == o.uri }) { side.push(o.clone()) } }
     let bare = s.lib.fresh_side(side)
     if !bare.is_empty() { s.asks.push(.Dress(bare)) }
 }
@@ -78,15 +79,34 @@ priv fn State.learn(mut s: State, move n: News, mut cmds: ui.Cmds<Msg>) {
             // The shelves come after the songs: until then the ones from before stand.
             if list.shelves.is_empty() && s.lib.list(uri) is .Some(o) { list.shelves = o.shelves.clone() }
             if list.banner.is_empty() && s.lib.list(uri) is .Some(o) { list.banner = o.banner.clone() }
+            let m3u_name = list.name.clone()
+            let m3u_by = list.by.clone()
+            let m3u_total = list.total
             s.lib.fresh(list)
+            if uri.starts_with(LOCAL_LIST) {
+                let found = s.lib.side.find_index({ x => x.uri == uri })
+                if found is .Some(i) {
+                    s.lib.side[i].name = m3u_name
+                    s.lib.side[i].by = m3u_by
+                    s.lib.side[i].made = true
+                    s.lib.side[i].length = m3u_total
+                } else {
+                    s.lib.side.push(Side { uri: uri.clone(), name: m3u_name, by: m3u_by, made: true, length: m3u_total, owner: "local", mine: false })
+                }
+                s.lib.rev += 1
+            }
             if s.no_list == uri { s.no_list = "" }
+            if uri == LIKED || uri == LOCAL { s.apply_local_liked() }
             if uri == LIKED || uri == s.place.key() { s.liked_fresh() }
             s.list_here(uri, mut cmds)
         }
         .More { uri, rows, songs: xs } => {
             let new = s.settle_rows(rows, xs)
             s.lib.more(uri, new)
-            if uri == LIKED { s.liked_fresh() }
+            if uri == LIKED {
+                s.apply_local_liked()
+                s.liked_fresh()
+            }
             // What plays from this list goes on into its new rows.
             if s.queue.from == uri { s.queue.lengthen([r.song for r in new]) }
             s.list_here(uri, mut cmds)
@@ -178,8 +198,17 @@ priv fn State.learn(mut s: State, move n: News, mut cmds: ui.Cmds<Msg>) {
                 s.chat.error = text
             }
         }
+        .PlaysLoaded(text) => if !text.is_empty() { s.plays_merge_tsv(text) } else { s.plays_loaded = true }
+        .ChatLive(text) => {
+            if s.chat.busy {
+                s.chat.live_text = text
+            }
+        }
         .ChatReply { ok, text, error } => {
             s.chat.busy = false
+            s.chat.live_text = ""
+            s.chat.started_ms = 0
+            s.chat.poll_due = false
             if ok {
                 s.chat.ready = true
                 s.chat.error = ""
@@ -236,11 +265,16 @@ pub fn State.told(mut s: State, t: Told, mut cmds: ui.Cmds<Msg>) {
         }
         .Followed(k) => {
             // The next song has begun by itself. Should the queue have changed in that very moment, the right one is started.
-            if k != s.playing && !(if s.ready is .Some((r, _)) { r == k } else { false }) { s.skip(false, mut cmds) } else if s.ready is .Some((ticket, _)) && ticket == k {
+            if k != s.playing && !(if s.ready is .Some((r, _)) { r == k } else { false }) {
+                s.finish_track_play()
+                s.skip(false, mut cmds)
+            } else if s.ready is .Some((ticket, _)) && ticket == k {
+                s.finish_track_play()
                 let .Some(e) = s.queue.next(false) else { return }
                 s.playing = k
                 s.ready = .None
                 s.play = Play { song: .Some(e.song), on: s.play.on }
+                s.begin_play_session(s.lib.songs.get(e.song).uri.clone())
                 s.want_words()
                 s.prepare()
             }

@@ -54,6 +54,16 @@ if [ -f scripts/antify-ask.sh ]; then
   cp scripts/antify-ask.sh "$new/scripts/antify-ask.sh"
   chmod +x "$new/scripts/antify-ask.sh"
 fi
+if [ -f scripts/antify-dl.py ]; then
+  mkdir -p "$new/scripts"
+  cp scripts/antify-dl.py "$new/scripts/antify-dl.py"
+  chmod +x "$new/scripts/antify-dl.py"
+fi
+if [ -f scripts/antify-stream.py ]; then
+  mkdir -p "$new/scripts"
+  cp scripts/antify-stream.py "$new/scripts/antify-stream.py"
+  chmod +x "$new/scripts/antify-stream.py"
+fi
 
 if [ -d "$out" ]; then
   mv "$out" "$old"

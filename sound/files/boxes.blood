@@ -144,8 +144,107 @@ priv fn read_comments(b: [u8], all: bool, mut t: Tags) {
             // Lyrics with times win.
             "SYNCEDLYRICS" => if !value.is_empty() { t.lyrics = move value }
             "LYRICS" | "UNSYNCEDLYRICS" => set_text(mut t.lyrics, move value)
+            "METADATA_BLOCK_PICTURE" => {
+                if !all { t.has_cover = true } else if (try std.enc.base64_decode_vec(value.trim(), .Standard)).ok() is .Some(pic) {
+                    if pic.len() > 32 { read_flac_picture(pic.view_of(), mut t) }
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// Reads an Ogg Vorbis page header at `at`, returning `(next_page_at, body_at, body_len, seg_count)`.
+priv fn ogg_page_info(mut r: Reader, fd: std.os.Fd, at: u64) -> Option<(u64, u64, u64, bool)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !fetch(mut r, fd, at, 27)? { return .None }
+    let hdr = got(r, at, 27)
+    if hdr[0..4] != b"OggS" || hdr[4] != 0 { return .None }
+    let continued = (hdr[5] & 1) != 0
+    let nseg = hdr[26].to_u64()
+    if !fetch(mut r, fd, at + 27, nseg)? { return .None }
+    let segs = got(r, at + 27, nseg)
+    let body_len: u64 = 0
+    for i in 0..nseg { body_len += segs[i].to_u64() }
+    let body_at = at + 27 + nseg
+    let next = body_at + body_len
+    if next > r.size { return .None }
+    .Some((next, body_at, body_len, continued))
+}
+
+/// Reads Ogg Vorbis duration (from the last page's granule), Vorbis comments, and optional `METADATA_BLOCK_PICTURE`.
+priv fn read_ogg(mut r: Reader, fd: std.os.Fd, start: u64, mut t: Tags) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 1. Identification header page (`\x01vorbis`)
+    let .Some((next1, body1, len1, _)) = ogg_page_info(mut r, fd, start)? else { return }
+    if len1 < 16 || !fetch(mut r, fd, body1, 16)? { return }
+    let id = got(r, body1, 16)
+    if id[0..7] != b"\x01vorbis" { return }
+    let rate = le32(id, 12)
+    if rate > 0 {
+        // Scan trailing window for the last valid OggS page with a non-negative granule.
+        let win = std.num.min<u64>(r.size, 65_536)
+        let tail_at = r.size - win
+        if fetch(mut r, fd, tail_at, win)? {
+            let tail = got(r, tail_at, win)
+            let last_granule: u64 = 0
+            if tail.len() >= 27 {
+                let i = tail.len() - 27
+                loop {
+                    if tail[i] == 'O' && tail[i + 1] == 'g' && tail[i + 2] == 'g' && tail[i + 3] == 'S' && tail[i + 4] == 0 {
+                        let g = le64(tail, i + 6)
+                        if (g >> 63) == 0 && g > 0 {
+                            last_granule = g
+                            break
+                        }
+                    }
+                    if i == 0 { break }
+                    i -= 1
+                }
+            }
+            if last_granule > 0 {
+                t.seconds = last_granule.to_f64() / rate.to_f64()
+            }
+        }
+    }
+
+    // 2. Reassemble comment header packet (`\x03vorbis`), which may span pages if it embeds cover art.
+    let packet: Vec<u8> = []
+    let at = next1
+    let started = false
+    let pages: u64 = 0
+    while pages < 64 {
+        pages += 1
+        if !fetch(mut r, fd, at, 27)? { break }
+        let hdr = got(r, at, 27)
+        if hdr[0..4] != b"OggS" || hdr[4] != 0 { break }
+        let nseg = hdr[26].to_u64()
+        if !fetch(mut r, fd, at + 27, nseg)? { break }
+        let segs = got(r, at + 27, nseg)
+        let body_at = at + 27 + nseg
+        let seg_sum: u64 = 0
+        let pkt_bytes: u64 = 0
+        let done = false
+        for i in 0..nseg {
+            let sl = segs[i].to_u64()
+            seg_sum += sl
+            if !done {
+                pkt_bytes += sl
+                if sl < 255 { done = true }
+            }
+        }
+        if !started {
+            if pkt_bytes < 7 || !fetch(mut r, fd, body_at, 7)? { break }
+            if got(r, body_at, 7) != b"\x03vorbis" { break }
+            started = true
+        }
+        if packet.len() + pkt_bytes > LARGEST { break }
+        if pkt_bytes > 0 && fetch(mut r, fd, body_at, pkt_bytes)? {
+            packet.push_bytes(got(r, body_at, pkt_bytes))
+        }
+        if done { break }
+        at = body_at + seg_sum
+    }
+    if packet.len() > 7 {
+        read_comments(packet.view_range(7, packet.len()), r.all, mut t)
     }
 }
 

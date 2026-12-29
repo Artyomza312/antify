@@ -1,0 +1,195 @@
+/// Lightweight play/skip counter backed by `agent-workspace/taste/plays.tsv`.
+/// Row format: `plays\tskips\tlast_played_epoch\tartist\ttitle\turi`
+namespace bloodify
+
+pub const PLAYS_HEADER: str = "plays\tskips\tlast_played_epoch\tartist\ttitle\turi"
+pub const PLAY_MIN_MS: u64 = 30_000
+pub const SKIP_MIN_MS: u64 = 3_000
+
+pub struct PlayStat {
+    pub plays: u64 = 0
+    pub skips: u64 = 0
+    pub last_played_s: u64 = 0
+    pub artist: str = ""
+    pub title: str = ""
+    pub uri: str = ""
+}
+
+priv fn tsv_clean(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim()
+}
+
+priv fn play_name_key(artist: str, title: str) -> str {
+    "${std.text.lower(tsv_clean(artist))}|${std.text.lower(tsv_clean(title))}"
+}
+
+pub fn play_threshold_ms(duration_ms: u64) -> u64 {
+    if duration_ms == 0 { return PLAY_MIN_MS }
+    std.num.max(std.num.min(PLAY_MIN_MS, duration_ms / 2), 1)
+}
+
+/// Call on the main thread (`std.sys.Env` is not shareable across forks).
+/// Checks `ANTIFY_AGENT_WORKSPACE`, repo cwd, binary parent `../../agent-workspace`, then `state_dir`.
+pub fn resolve_plays_path(state_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ws = std.sys.Env.var("ANTIFY_AGENT_WORKSPACE") ?? ""
+    if !ws.is_empty() { return clean_path("$ws/taste/plays.tsv") }
+    if fs_exists("agent-workspace") { return "agent-workspace/taste/plays.tsv" }
+    if (try std.sys.Process.self_path()).ok() is .Some(exe) {
+        if (try std.path.parent(exe)).ok() is .Some(dir) {
+            let up_ws = clean_path("$dir/../../agent-workspace")
+            if fs_exists(up_ws) { return clean_path("$up_ws/taste/plays.tsv") }
+        }
+    }
+    clean_path("$state_dir/plays.tsv")
+}
+
+/// Lookup by exact `uri`, falling back to lowercase `artist|title` (handles moved/re-encoded files).
+pub fn State.play_stat(s: State, song: Song) -> Option<PlayStat> {
+    if s.plays.get_cloned(song.uri) is .Some(st) { return .Some(st) }
+    let key = play_name_key(song.by, song.name)
+    if key != "|" {
+        if s.plays_by_name.get_cloned(key) is .Some(u) {
+            return s.plays.get_cloned(u)
+        }
+    }
+    .None
+}
+
+pub fn State.plays_of(s: State, song: Song) -> u64 {
+    if s.play_stat(song) is .Some(st) { st.plays } else { 0 }
+}
+
+/// Parses TSV and merges into `s.plays` (adds counts so early startup plays are never overwritten).
+pub fn State.plays_merge_tsv(mut s: State, text: str) {
+    let first = true
+    for raw in text.lines() {
+        let line = raw.replace("\r", "")
+        if line.is_empty() { continue }
+        if first {
+            first = false
+            if line.starts_with("plays\t") { continue }
+        }
+        let cols = line.split("\t")
+        if cols.len() < 6 { continue }
+        let plays = std.num.parse_u64(cols[0]) ?? 0
+        let skips = std.num.parse_u64(cols[1]) ?? 0
+        let last_s = std.num.parse_u64(cols[2]) ?? 0
+        let artist = tsv_clean(cols[3])
+        let title = tsv_clean(cols[4])
+        let uri = tsv_clean(cols[5])
+        if uri.is_empty() { continue }
+        let merged = if s.plays.get_cloned(uri) is .Some(cur) {
+            PlayStat {
+                plays: cur.plays + plays,
+                skips: cur.skips + skips,
+                last_played_s: std.num.max(cur.last_played_s, last_s),
+                artist: if cur.artist.is_empty() { artist.clone() } else { cur.artist },
+                title: if cur.title.is_empty() { title.clone() } else { cur.title },
+                uri: uri.clone(),
+            }
+        } else {
+            PlayStat { plays, skips, last_played_s: last_s, artist: artist.clone(), title: title.clone(), uri: uri.clone() }
+        }
+        s.plays.insert(uri.clone(), merged)
+        let nk = play_name_key(artist, title)
+        if nk != "|" { s.plays_by_name.insert(nk, uri) }
+    }
+    s.plays_loaded = true
+    s.plays_rev += 1
+}
+
+/// Formats sorted TSV: `plays` desc, `last_played_epoch` desc, `uri` asc.
+pub fn State.plays_to_tsv(s: State) -> str {
+    let rows: Vec<PlayStat> = []
+    for u in s.plays.keys_view() {
+        if s.plays.get_cloned(u) is .Some(st) { rows.push(st) }
+    }
+    rows.sort_by { a, b =>
+        if a.plays != b.plays { b.plays.cmp(a.plays) }
+        else if a.last_played_s != b.last_played_s { b.last_played_s.cmp(a.last_played_s) }
+        else { a.uri.cmp(b.uri) }
+    }
+    let out: Vec<str> = [PLAYS_HEADER.clone()]
+    for r in rows {
+        out.push("${r.plays}\t${r.skips}\t${r.last_played_s}\t${tsv_clean(r.artist)}\t${tsv_clean(r.title)}\t${tsv_clean(r.uri)}")
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// Resets per-playback-session counters when a track starts (or repeats).
+pub fn State.begin_play_session(mut s: State, uri: str) {
+    s.play_uri = uri.clone()
+    s.play_counted = false
+    s.play_skipped = false
+    s.play_listened_ms = 0
+}
+
+priv fn State.record_play_now(mut s: State, song: Song) {
+    if s.play_counted || song.uri.is_empty() { return }
+    s.play_counted = true
+    let now_s: u64 = if s.today_ms > 0 { (s.today_ms / 1000).to_u64() } else { 0 }
+    let artist = tsv_clean(song.by)
+    let title = tsv_clean(song.name)
+    let cur = s.plays.get_cloned(song.uri) ?? PlayStat { uri: song.uri.clone() }
+    let next = PlayStat {
+        plays: cur.plays + 1,
+        skips: cur.skips,
+        last_played_s: now_s,
+        artist: if artist.is_empty() { cur.artist } else { artist.clone() },
+        title: if title.is_empty() { cur.title } else { title.clone() },
+        uri: song.uri.clone(),
+    }
+    s.plays.insert(song.uri.clone(), next)
+    let nk = play_name_key(artist, title)
+    if nk != "|" { s.plays_by_name.insert(nk, song.uri.clone()) }
+    s.plays_dirty = true
+    s.plays_rev += 1
+}
+
+/// Call from `State.place_told` with real elapsed ms while playing (`0 < delta_ms <= 2000`).
+pub fn State.track_play_progress(mut s: State, delta_ms: u64) {
+    if s.play_counted || s.play_uri.is_empty() { return }
+    let song = if s.song_now() is .Some(x) { x.to_owned() } else { return }
+    if song.uri != s.play_uri {
+        s.begin_play_session(song.uri.clone())
+    }
+    s.play_listened_ms += delta_ms
+    if s.play_listened_ms >= play_threshold_ms(song.ms) {
+        s.record_play_now(song)
+    }
+}
+
+/// Call on natural track completion (`Told.Ended` / `Told.Followed`) before switching track.
+pub fn State.finish_track_play(mut s: State) {
+    if s.play_counted || s.play_uri.is_empty() { return }
+    if s.play_listened_ms == 0 && s.play.at_ms == 0 { return }
+    let song = if s.song_now() is .Some(x) { x.to_owned() } else { return }
+    if song.uri == s.play_uri {
+        s.record_play_now(song)
+    }
+}
+
+/// Call only on manual track switches (`Msg.Next`, row/queue click, `PlaySong`, `play_list`).
+pub fn State.record_skip_if_early(mut s: State) {
+    if s.play_counted || s.play_skipped || s.play_uri.is_empty() { return }
+    if s.play_listened_ms < SKIP_MIN_MS || s.play_listened_ms >= PLAY_MIN_MS { return }
+    let song = if s.song_now() is .Some(x) { x.to_owned() } else { return }
+    if song.uri != s.play_uri { return }
+    s.play_skipped = true
+    let artist = tsv_clean(song.by)
+    let title = tsv_clean(song.name)
+    let cur = s.plays.get_cloned(song.uri) ?? PlayStat { uri: song.uri.clone() }
+    let next = PlayStat {
+        plays: cur.plays,
+        skips: cur.skips + 1,
+        last_played_s: cur.last_played_s,
+        artist: if artist.is_empty() { cur.artist } else { artist.clone() },
+        title: if title.is_empty() { cur.title } else { title.clone() },
+        uri: song.uri.clone(),
+    }
+    s.plays.insert(song.uri.clone(), next)
+    let nk = play_name_key(artist, title)
+    if nk != "|" { s.plays_by_name.insert(nk, song.uri.clone()) }
+    s.plays_dirty = true
+    s.plays_rev += 1
+}

@@ -19,7 +19,7 @@ pub fn first_of(url: str) -> str { if url.starts_with(MOSAIC) { parts(url)[0].cl
 pub struct Cover {
     pub image: ui.ImageId
     /// Its strongest colour, for the light behind a page, and what visuals ask of it.
-    pub tint: u32 = 0x3a1a1e
+    pub tint: u32 = 0x16243a
     pub tokens: Vec<shader.Setting> = []
     /// The frame it was last drawn in.
     priv used: std.cell.Cell<u64>
@@ -197,5 +197,5 @@ pub fn tint_of(tokens: Vec<shader.Setting>) -> u32 {
             return n
         }
     }
-    0x4a0d18
+    0x0e3b4a
 }

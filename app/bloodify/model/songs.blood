@@ -86,6 +86,8 @@ pub fn sort_of(uri: str) -> Sort {
 /// The lists that have no address at Spotify.
 pub const LIKED: str = "bloodify:liked"
 pub const LOCAL: str = "bloodify:local"
+/// Prefix for native local `.m3u` / `.m3u8` playlists (falls through `sort_of` as `.Playlist`).
+pub const LOCAL_LIST: str = "bloodify:m3u:"
 /// The local library's label and phrase for the platform we are on.
 pub fn local_name() -> str { if std.os.target() is .Linux { "On This Computer" } else { "On This Mac" } }
 pub fn local_place() -> str { if std.os.target() is .Linux { "on this computer" } else { "on this Mac" } }

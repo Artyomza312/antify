@@ -1,0 +1,117 @@
+/// UI language support (Persian default with English toggle in Settings).
+/// Keeps music metadata (song/artist/album names, paths, URLs, shortcut keys) untouched.
+namespace bloodify
+
+@derive(Copy, Eq)
+pub enum Lang { Fa, En }
+
+pub fn State.is_fa(s: State) -> bool { s.lang is .Fa }
+
+pub fn State.tr(s: State, en: str, fa: str) -> str { if s.lang is .Fa { fa.clone() } else { en.clone() } }
+
+/// Text alignment matching the active UI language (`Right` for Persian, `Left` for English).
+pub fn State.align_start(s: State) -> ui.TextAlign { if s.lang is .Fa { .Right } else { .Left } }
+
+/// Returns true if the first strong directional letter in `text` is RTL (Arabic/Persian/Hebrew),
+/// matching UAX #9 rules P2/P3 so Persian text typed in an English UI auto-aligns cleanly.
+pub fn first_strong_rtl(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= 0x00C0 && u <= 0x024F) || (u >= 0x0370 && u <= 0x052F) {
+            return false
+        }
+        if (u >= 0x0590 && u <= 0x08FF) || (u >= 0xFB1D && u <= 0xFDFF) || (u >= 0xFE70 && u <= 0xFEFC) {
+            return true
+        }
+    }
+    false
+}
+
+/// Direction for pure text/header rows (avoid on absolute-positioned overlays/edges/sliders).
+pub fn State.dir(s: State) -> ui.Direction { if s.lang is .Fa { .RightToLeft } else { .LeftToRight } }
+
+pub fn State.local_label(s: State) -> str {
+    if s.lang is .Fa {
+        if std.os.target() is .Linux { "روی این رایانه" } else { "روی این مک" }
+    } else {
+        local_name()
+    }
+}
+
+pub fn State.local_where(s: State) -> str {
+    if s.lang is .Fa {
+        if std.os.target() is .Linux { "روی این رایانه" } else { "روی این مک" }
+    } else {
+        local_place()
+    }
+}
+
+pub fn State.songs_word(s: State, n: u64) -> str {
+    if s.lang is .Fa { "${count(n)} آهنگ" } else { songs(n) }
+}
+
+pub fn State.episodes_word(s: State, n: u64) -> str {
+    if s.lang is .Fa { "${count(n)} قسمت" } else if n == 1 { "1 episode" } else { "${count(n)} episodes" }
+}
+
+pub fn State.length_word(s: State, ms: u64) -> str {
+    if !(s.lang is .Fa) { return length(ms) }
+    let m = (ms + 30_000) / 60_000
+    if m < 60 { return "$m دقیقه" }
+    if m % 60 == 0 { "${m / 60} ساعت" } else { "${m / 60} ساعت و ${m % 60} دقیقه" }
+}
+
+pub fn State.kind_label(s: State, k: Kind) -> str {
+    if !(s.lang is .Fa) { return k.name() }
+    match k { .All => "همه", .Playlists => "پلی‌لیست‌ها", .Podcasts => "پادکست‌ها", .Albums => "آلبوم‌ها", .Artists => "هنرمندان" }
+}
+
+pub fn State.by_label(s: State, b: By) -> str {
+    if !(s.lang is .Fa) { return b.name() }
+    match b { .Recents => "اخیر", .Added => "تازه اضافه‌شده", .Alphabet => "الفبا", .Creator => "سازنده", .Custom => "ترتیب دلخواه" }
+}
+
+pub fn State.preset_label(s: State, i: u64) -> str {
+    if !(s.lang is .Fa) { return preset_name(i) }
+    let names: [str; 12] = ["تخت", "بیس", "بیس کمتر", "وکال", "زیر", "بلند", "راک", "الکترونیک", "آکوستیک", "کلاسیک", "پادکست", "شب"]
+    if i < 12 { names[i].clone() } else { "دلخواه" }
+}
+
+pub fn State.side_kind_word(s: State, x: Side) -> str {
+    if x.folder { return s.tr("Folder", "پوشه") }
+    match sort_of(x.uri) {
+        .Album => if x.note.is_empty() { s.tr("Album", "آلبوم") } else { x.note.clone() }
+        .Artist => s.tr("Artist", "هنرمند")
+        .Show => s.tr("Podcast", "پادکست")
+        _ => s.tr("Playlist", "پلی‌لیست")
+    }
+}
+
+pub fn State.side_note_t(s: State, x: Side) -> str {
+    let kind = s.side_kind_word(x)
+    if x.by.is_empty() || x.folder || (sort_of(x.uri) is .Artist) { kind } else { "$kind  •  ${x.by}" }
+}
+
+pub fn State.col_word(s: State, c: Col) -> str {
+    if !(s.lang is .Fa) { return title_word(c) }
+    match c { .Title => "عنوان", .Artist => "هنرمند", .Album => "آلبوم", .Added => "تاریخ افزودن", .Length => "مدت" }
+}
+
+pub fn State.ago_word(s: State, ms: i64, today_ms: i64) -> str {
+    if !(s.lang is .Fa) { return ago(ms, today_ms) }
+    let days = (today_ms - ms) / 86_400_000
+    if days <= 0 { return "امروز" }
+    if days == 1 { return "دیروز" }
+    if days < 7 { return "$days روز پیش" }
+    let t = std.time.civil_from_days(std.num.clamp(ms / 86_400_000, 0, 60000))
+    let months: [str; 12] = ["ژانویه", "فوریه", "مارس", "آوریل", "مه", "ژوئن", "ژوئیه", "اوت", "سپتامبر", "اکتبر", "نوامبر", "دسامبر"]
+    "${t.day.to_u64()} ${months[t.month.to_u64() - 1]} ${t.year.to_i64()}"
+}
+
+pub fn State.display_list_name(s: State, uri: str, name: str) -> str {
+    if s.lang is .Fa {
+        if uri == LOCAL && (name == "On This Computer" || name == "On This Mac") { return s.local_label() }
+        if uri == LIKED && name == "Liked Songs" { return "آهنگ‌های پسندیده" }
+    }
+    name.clone()
+}

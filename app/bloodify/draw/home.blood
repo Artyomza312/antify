@@ -2,17 +2,45 @@
 namespace bloodify
 
 fn draw_home_head(mut v: ui.View<Msg>, look: Look, s: State) {
+    let al = s.align_start()
     v.col("h", ui.Box { h: .Fill, pad: ui.Insets { left: 32.0, top: PAGE_TOP, right: 32.0, bottom: 0.0 } }) { v =>
-        let hello = if s.hour < 5 { "Still up" } else if s.hour < 12 { "Good morning" } else if s.hour < 18 { "Good afternoon" } else { "Good evening" }
-        v.text_box("hello", hello, .Fill, px(60.0), v.style(type_of(50.0 * look.title, TITLES, 0xffffff)))
+        let hello = if s.hour < 5 { s.tr("Still up", "هنوز بیداری") } else if s.hour < 12 { s.tr("Good morning", "صبح بخیر") } else if s.hour < 18 { s.tr("Good afternoon", "عصر بخیر") } else { s.tr("Good evening", "شب بخیر") }
+        v.text_box("hello", hello, .Fill, px(60.0), v.style(type_al(50.0 * look.title, TITLES, 0xffffff, al)))
         v.describe_heading()
         v.spacer("s", .Fill, px(16.0))
         if s.recent.is_empty() && s.home.is_empty() {
+            let quick: Vec<Card> = []
+            for x in s.lib.side {
+                if !x.folder && (x.uri == LIKED || x.uri == LOCAL || x.uri.starts_with(LOCAL_LIST)) {
+                    quick.push(Card { uri: x.uri.clone(), name: x.name.clone(), cover: x.cover.clone() })
+                }
+            }
+            if !quick.is_empty() {
+                let k = s.tiles()
+                let n = std.num.min(quick.len(), 2 * k)
+                let w = (s.inner_w() - 12.0 * (k - 1).to_f32()) / k.to_f32()
+                let i: u64 = 0
+                while i < n {
+                    v.row_ix(i, ui.Box { h: px(76.0), gap: 12.0 }) { v => for j in i..std.num.min(i + k, n) { draw_tile(mut v, look, s, j, quick[j], w) } }
+                    i += k
+                }
+            }
             if s.who is .Guest {
-                nothing(mut v, s.way(), "guest", "music.note.list", "The songs ${local_place()} are here. With Spotify there is a good deal more.") { v => pill(mut v, "in", "Sign in with Spotify", "", true, .SignIn) }
+                if quick.is_empty() {
+                    nothing(mut v, s.way(), "guest", "music.note.list", s.tr("The songs ${local_place()} are here. With Spotify there is a good deal more.", "آهنگ‌های ${s.local_where()} اینجا هستند. با اسپاتیفای امکانات بیشتری دارید.")) { v => pill(mut v, "in", s.tr("Sign in with Spotify", "ورود با اسپاتیفای"), "", true, .SignIn) }
+                } else {
+                    v.spacer("sg", .Fill, px(12.0))
+                    v.row("hint", ui.Box { h: px(52.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { radius: 10.0, bg: .Some(white(0.04)), border_w: 1.0, border: .Some(white(0.06)) }) }) { v =>
+                        line(mut v, "t", s.tr("Playing local library offline. Open Ask AI to discover & download more.", "در حال پخش کتابخانهٔ محلی. برای دانلود آهنگ‌های جدید بخش Ask AI را باز کنید."), .Fill, type_al(13.5, REGULAR, DIM, al))
+                        pill(mut v, "ask", s.tr("Ask AI", "دستیار هوشمند"), "sparkles", true, .Go(.Chat))
+                        pill(mut v, "in", s.tr("Sign in", "ورود"), "", false, .SignIn)
+                    }
+                }
             } else if s.offline {
-                nothing(mut v, s.way(), "off", "wifi.slash", "No connection to Spotify. The songs ${local_place()} play all the same.") { v => pill(mut v, "local", local_name(), "", false, .Go(.List(LOCAL))) }
-            } else {
+                if quick.is_empty() {
+                    nothing(mut v, s.way(), "off", "wifi.slash", s.tr("No connection to Spotify. The songs ${local_place()} play all the same.", "اتصال به اسپاتیفای برقرار نیست. آهنگ‌های ${s.local_where()} همچنان پخش می‌شوند.")) { v => pill(mut v, "local", s.local_label(), "", false, .Go(.List(LOCAL))) }
+                }
+            } else if quick.is_empty() {
                 v.col("wait", ui.Box { h: px(260.0), align: .Center, justify: .Center }) { v => spinner(mut v, "s", 48.0, ink(BLOOD)) }
             }
             return
@@ -43,7 +71,7 @@ fn draw_tile(mut v: ui.View<Msg>, look: Look, s: State, j: u64, c: Card, w: f32)
     v.row_ix(j, ui.Box { w: px(w), h: px(64.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(white(if hot { 0.15 } else { 0.08 })) }) }) { v =>
         v.on_click(.Open(.Card(c.uri.clone())))
         face(mut v, look, s, c.uri, c.cover, c.name, 64.0, 0.0)
-        line(mut v, "t", c.name, .Fill, type_of(16.0, MEDIUM, if playing { BRIGHT } else { TEXT }))
+        line(mut v, "t", s.display_list_name(c.uri, c.name), .Fill, type_of(16.0, MEDIUM, if playing { BRIGHT } else { TEXT }))
         if hot { round_play(mut v, look, "p", s, c.uri, 36.0) } else if playing && s.play.on && w > 170.0 { symbol(mut v, s.way(), "on", "waveform", 24.0, 14.0, 1, ink(BLOOD)) }
     }
     v.on_input { move e => spot_input(e, .Card(c.uri.clone()), .Scroll(wheel_of(e)), s.drag is .Some(_)) }
@@ -55,16 +83,16 @@ fn draw_ask(mut v: ui.View<Msg>, s: State) {
     let q = if here { s.query } else { "" }
     let hot = !s.rolling && v.hover_within(v.scope_id().child("ask"))
     v.stack("ask", ui.Box { w: px(s.ask_w()), h: px(38.0) }) { v =>
-        v.row("field", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(0x000000, 0.42)), border_w: 1.0, border: .Some(white(if s.asking || here { 0.26 } else if hot { 0.16 } else { 0.05 })) }) }) { v =>
+        v.row("field", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(0x020617, 0.55)), border_w: 1.0, border: .Some(white(if s.asking || here { 0.28 } else if hot { 0.18 } else { 0.08 })) }) }) { v =>
             if here && s.found.busy { spinner(mut v, "w", 20.0, ink(BLOOD)) } else { symbol(mut v, s.way(), "i", "magnifyingglass", 20.0, 14.0, 2, ink(DIM)) }
-            v.field("q", "Search", q, ui.FieldSpec { h: px(34.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, color: .Some(ink(TEXT)), caret_ink: .Some(ink(BRIGHT)), pad: in_field(6.0, 34.0, 15.5), font: ui.Font.sized(15.5, MEDIUM) }) }) { move t => .Query(t) }
-            if !q.is_empty() { icon(mut v, s.way(), "x", "xmark.circle.fill", "Clear", 28.0, 13.0, FAINT, .Query("")) } else if !s.asking && s.ask_w() > 200.0 {
-                word(mut v, "k", s.key_here("⌘L"), type_of(13.0, MEDIUM, 0xa3989a))
+            v.field("q", s.tr("Search", "جستجو"), q, ui.FieldSpec { h: px(34.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, color: .Some(ink(TEXT)), caret_ink: .Some(ink(BRIGHT)), pad: in_field(6.0, 34.0, 15.5), font: ui.Font.aligned(15.5, MEDIUM, if first_strong_rtl(q) { ui.TextAlign.Right } else { s.align_start() }) }) }) { move t => .Query(t) }
+            if !q.is_empty() { icon(mut v, s.way(), "x", "xmark.circle.fill", s.tr("Clear", "پاک‌کردن"), 28.0, 13.0, FAINT, .Query("")) } else if !s.asking && s.ask_w() > 200.0 {
+                word(mut v, "k", s.key_here("⌘L"), type_of(13.0, MEDIUM, DIM))
                 v.spacer("e", px(8.0), px(1.0))
             }
         }
         // The first press asks for the keyboard; those after it are the field's.
-        if !s.asking && !here { unseen(mut v, "first", "Search", ui.Style { corners: .Capsule, bg: .Some(ui.Color.clear()) }, .Go(.Search)) }
+        if !s.asking && !here { unseen(mut v, "first", s.tr("Search", "جستجو"), ui.Style { corners: .Capsule, bg: .Some(ui.Color.clear()) }, .Go(.Search)) }
     }
 }
 /// As wide as fits in the middle between the arrows and what stands at the right.
@@ -74,11 +102,11 @@ fn State.ask_w(s: State) -> f32 { if s.ask_alone() { s.main_w() - 40.0 } else { 
 
 /// What was searched before, under the field as long as that is empty. A press beside it takes it away.
 fn draw_asked(mut v: ui.View<Msg>, s: State) {
-    unseen(mut v, "beside", "Close", ui.Style { bg: .Some(ui.Color.clear()) }, .Close)
+    unseen(mut v, "beside", s.tr("Close", "بستن"), ui.Style { bg: .Some(ui.Color.clear()) }, .Close)
     if s.searches.is_empty() { return }
     float(mut v, "asked", (s.main_w() - s.ask_w()) * 0.5, TOP_H - 2.0, s.ask_w(), 42.0 + s.searches.len().to_f32() * 40.0) { v =>
         v.col("in", ui.Box { h: .Fill, pad: ui.Insets { left: 6.0, top: 10.0, right: 6.0, bottom: 6.0 } }) { v =>
-            v.row("t", ui.Box { h: px(26.0), pad: ui.Insets.xy(10.0, 0.0) }) { v => line(mut v, "t", "Searched before", .Fill, type_of(13.0, MEDIUM, FAINT)) }
+            v.row("t", ui.Box { h: px(26.0), pad: ui.Insets.xy(10.0, 0.0) }) { v => line(mut v, "t", s.tr("Searched before", "جستجوهای اخیر"), .Fill, type_al(13.0, MEDIUM, FAINT, s.align_start())) }
             for i in 0..s.searches.len() {
                 let t = s.searches[i]
                 v.row_ix(i, ui.Box { h: px(40.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.07)) }) }) { v =>
@@ -96,77 +124,86 @@ fn draw_search_head(mut v: ui.View<Msg>, s: State) {
     v.col("h", ui.Box { h: .Fill, pad: ui.Insets { left: 32.0, top: PAGE_TOP, right: 32.0, bottom: 0.0 } }) { v => nothing(mut v, s.way(), "none", "magnifyingglass", s.found.trouble) { _v => {} } }
 }
 
-fn setting(mut v: ui.View<Msg>, key: str, title: str, about: str) {
+fn setting_t(mut v: ui.View<Msg>, s: State, key: str, title: str, about: str) {
+    let al = s.align_start()
     v.col(key, ui.Box { gap: 2.0 }) { v =>
-        line(mut v, "t", title, .Fill, type_of(16.5, HALF, TEXT))
-        line(mut v, "a", about, .Fill, type_of(14.0, REGULAR, DIM))
+        line(mut v, "t", title, .Fill, type_al(16.5, HALF, TEXT, al))
+        line(mut v, "a", about, .Fill, type_al(14.0, REGULAR, DIM, al))
     }
 }
 
 fn draw_settings(mut v: ui.View<Msg>, look: Look, s: State) {
+    let al = s.align_start()
     v.col("h", ui.Box { h: .Fill, max_w: 760.0, gap: 0.0, pad: ui.Insets { left: 32.0, top: PAGE_TOP, right: 32.0, bottom: 0.0 } }) { v =>
-        v.text_box("t", "Settings", .Fill, px(64.0), v.style(type_of(46.0 * look.title, TITLES, 0xffffff)))
+        v.text_box("t", s.tr("Settings", "تنظیمات"), .Fill, px(64.0), v.style(type_al(46.0 * look.title, TITLES, 0xffffff, al)))
         gap(mut v, "g0", 24.0)
-        v.row("who", ui.Box { h: px(68.0), align: .Center }) { v =>
+        // Language toggle (Persian / English)
+        v.row("lang", ui.Box { h: px(68.0), gap: 10.0, align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            setting_t(mut v, s, "s", s.tr("Language", "زبان برنامه"), s.tr("Switch between Persian (RTL) and English", "تغییر زبان بین فارسی (راست‌به‌چپ) و انگلیسی"))
+            pill(mut v, "fa", "فارسی", "", s.lang is .Fa, .SetLang(.Fa))
+            pill(mut v, "en", "English", "", s.lang is .En, .SetLang(.En))
+        }
+        v.rect("llang", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
+        v.row("who", ui.Box { h: px(68.0), align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
             match s.who {
                 .In { name } => {
-                    setting(mut v, "s", "Spotify", "Signed in as $name${if s.took_ms > 0 { ". The last song began ${s.took_ms} ms after it was asked for" } else { "" }}")
-                    pill(mut v, "b", "Sign out", "", false, .SignOut)
+                    setting_t(mut v, s, "s", s.tr("Spotify", "اسپاتیفای"), s.tr("Signed in as $name${if s.took_ms > 0 { ". The last song began ${s.took_ms} ms after it was asked for" } else { "" }}", "واردشده با نام $name${if s.took_ms > 0 { ". آخرین آهنگ پس از ${s.took_ms} میلی‌ثانیه پخش شد" } else { "" }}"))
+                    pill(mut v, "b", s.tr("Sign out", "خروج"), "", false, .SignOut)
                 }
                 _ => {
-                    setting(mut v, "s", "Spotify", "Not signed in")
-                    pill(mut v, "b", "Sign in", "", true, .SignIn)
+                    setting_t(mut v, s, "s", s.tr("Spotify", "اسپاتیفای"), s.tr("Not signed in", "وارد نشده‌اید"))
+                    pill(mut v, "b", s.tr("Sign in", "ورود"), "", true, .SignIn)
                 }
             }
         }
         v.rect("l0", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
-        v.row("size", ui.Box { h: px(68.0), gap: 14.0, align: .Center }) { v =>
-            setting(mut v, "s", "Size", if s.in_panel { "How large everything is" } else if std.os.target() is .Linux { "How large everything is. Ctrl++ and Ctrl+− do the same, Ctrl+0 is as it was" } else { "How large everything is. ⌘ + and ⌘ − do the same, ⌘ 0 is as it was" })
+        v.row("size", ui.Box { h: px(68.0), gap: 14.0, align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            setting_t(mut v, s, "s", s.tr("Size", "اندازه رابط کاربری"), if s.in_panel { s.tr("How large everything is", "مقیاس نمایش برنامه") } else if std.os.target() is .Linux { s.tr("How large everything is. Ctrl++ and Ctrl+− do the same, Ctrl+0 is as it was", "مقیاس نمایش. با Ctrl++ و Ctrl+− تغییر دهید، Ctrl+0 پیش‌فرض است") } else { s.tr("How large everything is. ⌘ + and ⌘ − do the same, ⌘ 0 is as it was", "مقیاس نمایش. با ⌘+ و ⌘− تغییر دهید، ⌘0 پیش‌فرض است") })
             let z = s.zoom_held ?? s.zoom
             v.text_box("n", "${std.f32.round(z * 100.0).to_u64()} %", px(56.0), px(20.0), v.style(ui.Style { color: .Some(ink(DIM)), font: ui.Font.aligned(14.0, DIGITS, .Right) }))
-            slider_held(mut v, s.way(), "z", "Size", z - 0.8, 150.0) { x, pulled => if pulled { .ZoomHold(0.8 + x) } else { .ZoomTo(0.8 + x) } }
+            slider_held(mut v, s.way(), "z", s.tr("Size", "اندازه"), z - 0.8, 150.0) { x, pulled => if pulled { .ZoomHold(0.8 + x) } else { .ZoomTo(0.8 + x) } }
         }
-        if !s.in_panel {
+        if !s.in_panel && !(std.os.target() is .Linux) {
             v.rect("l6", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
             draw_solo_row(mut v, s)
         }
         v.rect("l4", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
-        v.row("eq", ui.Box { h: px(68.0), align: .Center }) { v =>
-            setting(mut v, "s", "Equalizer", if !s.eq_on { "Off" } else if s.preset < 12 { preset_name(s.preset) } else { "Your own curve" })
-            pill(mut v, "b", "Open", "", false, .Equalizer)
+        v.row("eq", ui.Box { h: px(68.0), align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            setting_t(mut v, s, "s", s.tr("Equalizer", "اکولایزر"), if !s.eq_on { s.tr("Off", "خاموش") } else if s.preset < 12 { s.preset_label(s.preset) } else { s.tr("Your own curve", "منحنی دلخواه") })
+            pill(mut v, "b", s.tr("Open", "باز کردن"), "", false, .Equalizer)
         }
         v.rect("l1", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
-        v.row("files", ui.Box { h: px(68.0), align: .Center }) { v =>
-            setting(mut v, "s", "Songs ${local_place()}", "Antify looks in these folders, and in the folders inside them")
-            pill(mut v, "b", "Add a folder", "", false, .AddFolder)
+        v.row("files", ui.Box { h: px(68.0), align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            setting_t(mut v, s, "s", s.tr("Songs ${local_place()}", "آهنگ‌های ${s.local_where()}"), s.tr("Antify looks in these folders, and in the folders inside them", "antify این پوشه‌ها و زیرپوشه‌های آن‌ها را بررسی می‌کند"))
+            pill(mut v, "b", s.tr("Add a folder", "افزودن پوشه"), "", false, .AddFolder)
         }
         for i in 0..s.folders.len() {
             v.row_ix(i, ui.Box { h: px(40.0), gap: 10.0, align: .Center }) { v =>
                 symbol(mut v, s.way(), "i", "folder.fill", 20.0, 13.0, 2, ink(BLOOD))
-                line(mut v, "t", s.folders[i], .Fill, type_of(14.5, REGULAR, 0xc9bfc1))
-                icon(mut v, s.way(), "x", "xmark", "Remove the folder", 28.0, 11.0, DIM, .DropFolder(i))
+                line(mut v, "t", s.folders[i], .Fill, type_of(14.5, REGULAR, TEXT_SOFT))
+                icon(mut v, s.way(), "x", "xmark", s.tr("Remove the folder", "حذف پوشه"), 28.0, 11.0, DIM, .DropFolder(i))
             }
         }
         v.rect("l5", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
-        v.row("kept", ui.Box { h: px(68.0), align: .Center }) { v =>
-            let mb = if s.kept is .Some(n) { "${count((n + 500_000) / 1_000_000)} MB now" } else { "looking" }
-            setting(mut v, "s", "Kept songs", "Songs you heard stay ${local_place()}, up to ${KEEP_SONGS / 1_000_000} MB: $mb")
-            pill(mut v, "b", "Clear", "", false, .ClearSongs)
+        v.row("kept", ui.Box { h: px(68.0), align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            let mb = if s.kept is .Some(n) { s.tr("${count((n + 500_000) / 1_000_000)} MB now", "هم‌اکنون ${count((n + 500_000) / 1_000_000)} مگابایت") } else { s.tr("looking", "در حال بررسی") }
+            setting_t(mut v, s, "s", s.tr("Kept songs", "آهنگ‌های ذخیره‌شده"), s.tr("Songs you heard stay ${local_place()}, up to ${KEEP_SONGS / 1_000_000} MB: $mb", "آهنگ‌های شنیده‌شده تا سقف ${KEEP_SONGS / 1_000_000} مگابایت نگه داشته می‌شوند: $mb"))
+            pill(mut v, "b", s.tr("Clear", "پاک‌سازی"), "", false, .ClearSongs)
         }
         v.rect("l3", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
-        v.row("own", ui.Box { h: px(68.0), align: .Center }) { v =>
-            setting(mut v, "s", "Your own visuals", "Files that end in .wgsl; they are read again as you save them")
-            pill(mut v, "b", "Open the folder", "", false, .OwnVisuals)
+        v.row("own", ui.Box { h: px(68.0), align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            setting_t(mut v, s, "s", s.tr("Your own visuals", "ویژوالایزرهای شخصی"), s.tr("Files that end in .wgsl; they are read again as you save them", "فایل‌های .wgsl که با ذخیره، دوباره بارگذاری می‌شوند"))
+            pill(mut v, "b", s.tr("Open the folder", "باز کردن پوشه"), "", false, .OwnVisuals)
         }
         v.rect("l2", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
         gap(mut v, "g1", 18.0)
-        line(mut v, "keys", "Keys", .Fill, type_of(16.5, HALF, TEXT))
+        line(mut v, "keys", s.tr("Keys", "کلیدهای میانبر"), .Fill, type_al(16.5, HALF, TEXT, al))
         gap(mut v, "g2", 8.0)
         let keys = all_keys(s)
         for i in 0..keys.len() {
-            v.row_at("key", i, ui.Box { h: px(30.0), gap: 16.0, align: .Center }) { v =>
-                line(mut v, "k", keys[i].0, px(130.0), type_of(14.5, HALF, TEXT))
-                line(mut v, "t", keys[i].1, .Fill, type_of(14.5, REGULAR, DIM))
+            v.row_at("key", i, ui.Box { h: px(30.0), gap: 16.0, align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+                line(mut v, "k", keys[i].0, px(130.0), type_al(14.5, HALF, TEXT, .Left))
+                line(mut v, "t", keys[i].1, .Fill, type_al(14.5, REGULAR, DIM, al))
             }
         }
     }
@@ -174,6 +211,22 @@ fn draw_settings(mut v: ui.View<Msg>, look: Look, s: State) {
 
 /// Every key and what it does, as Settings and the sheet of keys write them.
 fn all_keys(s: State) -> Vec<(str, str)> {
-    let all = [("V", "The visualizer, and back"), ("⌘ +  ⌘ −  ⌘ 0", "Larger, smaller, as it was"), ("Space", "Play and pause"), ("⌘ ←  ⌘ →", "The song before, the next song"), ("← →", "5 seconds back, 5 on"), ("⌘ ↑  ⌘ ↓", "Louder, quieter"), ("⌘ K", "Every command, every playlist"), ("⌘ L", "Search"), ("⌘ [  ⌘ ]", "Back, forward"), ("⌘ F", "Find in this list, or search"), ("L  Q  E", "Lyrics, queue, equalizer"), ("S  R  M", "Shuffle, repeat, mute"), ("A", "Add the song to a playlist"), ("⌘ Z", "Undo"), ("?", "All keys")]
+    let all = [
+        ("V", s.tr("The visualizer, and back", "باز/بسته کردن ویژوالایزر")),
+        ("⌘ +  ⌘ −  ⌘ 0", s.tr("Larger, smaller, as it was", "بزرگ‌تر، کوچک‌تر، پیش‌فرض")),
+        ("Space", s.tr("Play and pause", "پخش و توقف")),
+        ("⌘ ←  ⌘ →", s.tr("The song before, the next song", "آهنگ قبلی، آهنگ بعدی")),
+        ("← →", s.tr("5 seconds back, 5 on", "۵ ثانیه عقب، ۵ ثانیه جلو")),
+        ("⌘ ↑  ⌘ ↓", s.tr("Louder, quieter", "صدای بلندتر، آرام‌تر")),
+        ("⌘ K", s.tr("Every command, every playlist", "همهٔ دستورها و پلی‌لیست‌ها")),
+        ("⌘ L", s.tr("Search", "جستجو")),
+        ("⌘ [  ⌘ ]", s.tr("Back, forward", "بازگشت، جلو")),
+        ("⌘ F", s.tr("Find in this list, or search", "جستجو در این لیست")),
+        ("L  Q  E", s.tr("Lyrics, queue, equalizer", "متن آهنگ، صف پخش، اکولایزر")),
+        ("S  R  M", s.tr("Shuffle, repeat, mute", "تصادفی، تکرار، بی‌صدا")),
+        ("A", s.tr("Add the song to a playlist", "افزودن آهنگ به پلی‌لیست")),
+        ("⌘ Z", s.tr("Undo", "واگرد")),
+        ("?", s.tr("All keys", "همهٔ میانبرها")),
+    ]
     [(s.key_here(k), t.clone()) for (k, t) in all if !s.key_here(k).is_empty()]
 }

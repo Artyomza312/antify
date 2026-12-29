@@ -170,6 +170,7 @@ priv fn run_app_body(
         let t1 = fork { provide { sound.Mac } { play_on(quiet, deck, library, told, now, ring) { MacAny.wake() } } }
         // Read first: the session is opened with the song from the last time.
         let s = State.started(d.state)
+        s.chat.live_file = "${d.cache}/chat-live.txt"
         // Asked for before anything else, so that it is the first thing the session does.
         if s.restored() is .Some((uri, ms)) { let _ = deck.try_send(.Prime { uri, ms }) }
         let first = if s.restored() is .Some((uri, _)) { uri } else { "" }
@@ -179,18 +180,31 @@ priv fn run_app_body(
         let t5 = fork { solo_on(quiet, soloist.Config { folder: "${d.state}/soloist", cache: "${d.cache}/soloist", entry: if quiet { "Antify Soloist test" } else { "Antify Soloist" }, testing: quiet }, solo, news, told, now, ring) { MacAny.wake() } }
         let chat_bridge = resolve_bridge()
         let chat_lib = resolve_library_dir()
+        let plays_path = resolve_plays_path(d.state)
+        s.chat.library_dir = chat_lib.clone()
+        if s.folders.is_empty() && fs_exists(chat_lib) {
+            s.folders.push(chat_lib.clone())
+            s.stirs += 1
+        }
         let chat: std.sync.Channel<ToChat> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move chat)
         let t6 = fork { chat_on(chat_bridge, chat_lib, chat, news) { MacAny.wake() } }
 
-        if s.place is .List(u) { let _ = library.try_send(.Ask(.List(u.clone()))) }
+        if s.place is .List(u) && !u.starts_with(LOCAL_LIST) && u != LOCAL { let _ = library.try_send(.Ask(.List(u.clone()))) }
         s.tell_volume()
         s.tell_eq()
+        let _ = chores.try_send(.Files(.LoadPlays { path: plays_path.clone() }))
         let _ = chores.try_send(.Files(.Folders(s.folders.clone())))
 
-        out = window_loop(mode, d, mut s, began, news, told, deck, late, library, chores, painted, screen, solo, chat, now, frame, linux_frame, each)
+        out = window_loop(mode, d, plays_path.clone(), mut s, began, news, told, deck, late, library, chores, painted, screen, solo, chat, now, frame, linux_frame, each)
 
         s.ended(d.state)
+        if s.plays_dirty && s.plays_loaded {
+            if (try std.path.parent(plays_path)).ok() is .Some(dir) && !dir.is_empty() {
+                std.sys.Fs.make_dir_all(dir) ?? {}
+            }
+            std.sys.Fs.write_atomic(plays_path, s.plays_to_tsv()) ?? {}
+        }
         // Nobody waits for the network when the person has said goodbye.
         if !mode.quiet { MacWindow.leave() }
         let _ = deck.try_send(.Quit)
@@ -212,7 +226,7 @@ priv fn run_app_body(
 }
 
 priv fn window_loop(
-    mode: Mode, d: Dirs, mut s: State, began: u64, news: std.sync.Channel<News>, told: std.sync.Channel<Told>, deck: std.sync.Channel<ToPlayer>, late: std.sync.Channel<ToPlayer>, library: std.sync.Channel<ToLibrary>, chores: std.sync.Channel<Chore>,
+    mode: Mode, d: Dirs, plays_path: str, mut s: State, began: u64, news: std.sync.Channel<News>, told: std.sync.Channel<Told>, deck: std.sync.Channel<ToPlayer>, late: std.sync.Channel<ToPlayer>, library: std.sync.Channel<ToLibrary>, chores: std.sync.Channel<Chore>,
     painted: std.sync.Channel<Painted>, screen: std.sync.Channel<ToScreen>, solo: std.sync.Channel<ToSolo>, chat: std.sync.Channel<ToChat>, now: std.sync.Mutex<Now>, frame: std.sync.Mutex<Frame>, linux_frame: std.sync.Mutex<LinuxFrame>, each: (u64, State) -> bool,
 ) -> u8 needs { MacAny, MacWindow, ui.WindowHost, ui.MacUnsafeHost, std.sys.Clock, std.sys.Stdio } {
     let bare = mode.quiet && !mode.window
@@ -295,8 +309,9 @@ priv fn window_loop(
                 sh.on_change { i => .Resized { w: i.w, h: i.h, focused: i.focused, scale: i.scale } }
                 if scripted { sh.every("script", std.time.millis(mode.beat.to_i64()), .Nothing) }
                 if s.solo.open && (s.solo.state is .Unpaired) { sh.every("pair", std.time.seconds(1), .SoloWaited) }
-                if fading { sh.every("fade", std.time.millis(8), .Nothing) }
+                if fading { sh.every("fade", std.time.millis(16), .Nothing) }
                 if s.play.loading { sh.every("load", std.time.seconds(1), .Waited) }
+                if s.chat.busy { sh.every("chat_live", std.time.millis(350), .ChatPoll) }
                 if ticking { sh.every("clock", std.time.millis(if bare { 250 } else { 125 }), .Tick) }
             },
             { _id, s, mut v => draw(mut v, look, s) },
@@ -433,6 +448,12 @@ priv fn window_loop(
         s.for_solo(solo, mut l.solo_nth)
         let chat_asks = std.mem.replace(mut s.chat_asks, [])
         for ca in move chat_asks { let _ = chat.try_send(ca) }
+        if s.chat.poll_due {
+            s.chat.poll_due = false
+            if s.chat.busy && !s.chat.live_file.is_empty() {
+                let _ = chores.try_send(.Files(.ChatLive(s.chat.live_file.clone())))
+            }
+        }
         now.with { mut x => x.solo = s.solo.now }
         if mode.lag > 0 { l.hands.pass(mut s, library, late, chores) } else { l.hands.pass(mut s, library, deck, chores) }
         for w in std.mem.replace(mut s.wishes, []) {
@@ -513,6 +534,10 @@ priv fn window_loop(
         }
         if !mode.quiet { l.tell_mac(s, chores, t) }
         l.keeper.turn(s, d.state, chores, t)
+        if s.plays_dirty && s.plays_loaded {
+            s.plays_dirty = false
+            let _ = chores.try_send(.Files(.SavePlays { path: plays_path.clone(), text: s.plays_to_tsv() }))
+        }
         if l.keeper.is_quiet(t) && l.forgetter.turn(mut s) is .Some((lists, songs)) {
             let _ = library.try_send(.Forget { lists, songs })
             l.loose = true

@@ -1,5 +1,5 @@
-/// The Ask AI chat page: talks to `scripts/antify-ask.sh` (`agy --print`) on a background thread.
-/// Honest v1: shows the full reply when the command finishes (not live token streaming).
+/// The Ask AI chat page: talks to `scripts/antify-ask.sh` (`agy --print`) on a background thread,
+/// polling `s.chat.live_file` for live step progress and streaming partial text.
 namespace bloodify
 
 priv fn est_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> f32 {
@@ -19,25 +19,29 @@ priv fn est_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> f32 
 
 fn draw_chat(mut v: ui.View<Msg>, look: Look, s: State, w: f32) {
     let inner = std.f32.max(w - 64.0, 240.0)
+    let al = s.align_start()
     v.col("chat", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 32.0, top: PAGE_TOP, right: 32.0, bottom: 20.0 } }) { v =>
         // Header row
-        v.row("head", ui.Box { h: px(64.0), gap: 12.0, align: .Center }) { v =>
-            v.col("titles", ui.Box { gap: 2.0 }) { v =>
+        v.row("head", ui.Box { h: px(64.0), gap: 10.0, align: .Center }) { v =>
+            v.col("titles", ui.Box { w: .Fill, gap: 2.0 }) { v =>
                 v.row("tr", ui.Box { gap: 10.0, align: .Center }) { v =>
-                    symbol(mut v, s.way(), "i", "sparkles", 26.0, 20.0, 2, ink(BLOOD))
-                    v.text_box("t", "Ask AI", .Hug, px(44.0), v.style(type_of(34.0 * look.title, TITLES, 0xffffff)))
+                    symbol(mut v, s.way(), "i", "sparkles", 24.0, 19.0, 2, ink(BLOOD))
+                    let title_text = s.tr("Ask AI", "دستیار هوشمند")
+                    let title_font = ui.Font.sized(32.0 * look.title, TITLES)
+                    let title_w = std.f32.ceil(v.measure_text(title_text, title_font)) + 8.0
+                    v.text_box("t", title_text, px(title_w), px(42.0), v.style(ui.Style { color: .Some(ink(0xffffff)), font: title_font }))
                     v.describe_heading()
-                    let badge = if s.chat.busy { "Running agy…" } else if s.chat.ready { "Ready" } else if !s.chat.checked { "Checking…" } else { "Unavailable" }
-                    let badge_bg = if s.chat.busy { ink(BLOOD, 0.25) } else if s.chat.ready { white(0.09) } else if !s.chat.checked { white(0.06) } else { ink(BLOOD, 0.35) }
+                    let badge = if s.chat.busy { s.tr("Running agy…", "در حال اجرای agy…") } else if s.chat.ready { s.tr("Ready", "آماده") } else if !s.chat.checked { s.tr("Checking…", "در حال بررسی…") } else { s.tr("Unavailable", "ناموجود") }
+                    let badge_bg = if s.chat.busy { ink(BLOOD, 0.25) } else if s.chat.ready { white(0.09) } else if !s.chat.checked { white(0.06) } else { ink(0x991b1b, 0.45) }
                     v.row("badge", ui.Box { w: .Hug, h: px(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(badge_bg) }) }) { v =>
-                        v.text("b", badge, v.style(type_of(12.5, MEDIUM, if s.chat.busy || (!s.chat.ready && s.chat.checked) { BRIGHT } else { DIM })))
+                        v.text("b", badge, v.style(type_of(12.5, MEDIUM, if s.chat.busy { BRIGHT } else if !s.chat.ready && s.chat.checked { 0xfda4af } else { DIM })))
                     }
+                    v.space()
                 }
-                line(mut v, "sub", "Runs agy via scripts/antify-ask.sh · Reply appears when done (non-streaming v1)", .Fill, type_of(13.0, REGULAR, FAINT))
+                line(mut v, "sub", s.tr("Runs agy via scripts/antify-ask.sh · Live progress", "اجرای agy از طریق scripts/antify-ask.sh · نمایش زندهٔ مراحل"), .Fill, type_al(12.5, REGULAR, FAINT, al))
             }
-            v.space()
-            pill(mut v, "scan", "Scan library", "folder", false, .ChatScanLibrary)
-            pill(mut v, "new", "New chat", "plus", false, .ChatNew)
+            pill(mut v, "scan", s.tr("Scan library", "اسکن کتابخانه"), "folder", false, .ChatScanLibrary)
+            pill(mut v, "new", s.tr("New chat", "گفتگوی جدید"), "plus", false, .ChatNew)
         }
 
         // Error banner (missing agy, auth failure, bridge error, timeout)
@@ -45,9 +49,9 @@ fn draw_chat(mut v: ui.View<Msg>, look: Look, s: State, w: f32) {
             v.spacer("ge", .Fill, px(10.0))
             let ef = ui.Font.sized(13.5, REGULAR)
             let elines = est_lines(mut v, s.chat.error, ef, inner - 32.0)
-            v.row("err", ui.Box { h: px(std.f32.min(20.0 + elines * 20.0, 140.0)), pad: ui.Insets.xy(14.0, 10.0), align: .Center, gap: 10.0, style: v.style(ui.Style { radius: 10.0, bg: .Some(ink(0x3b0c14)), border_w: 1.0, border: .Some(ink(BLOOD, 0.6)) }) }) { v =>
-                symbol(mut v, s.way(), "ei", "exclamationmark.triangle.fill", 20.0, 15.0, 2, ink(BRIGHT))
-                v.text_box("et", s.chat.error, .Fill, px(std.f32.min(elines * 20.0, 118.0)), v.style(ui.Style { color: .Some(ink(0xffd6dc)), font: ef }))
+            v.row("err", ui.Box { h: px(std.f32.min(20.0 + elines * 20.0, 140.0)), pad: ui.Insets.xy(14.0, 10.0), align: .Center, gap: 10.0, style: v.style(ui.Style { radius: 10.0, bg: .Some(ink(0x2a1420)), border_w: 1.0, border: .Some(ink(0xe11d48, 0.6)) }) }) { v =>
+                symbol(mut v, s.way(), "ei", "exclamationmark.triangle.fill", 20.0, 15.0, 2, ink(0xfda4af))
+                v.text_box("et", s.chat.error, .Fill, px(std.f32.min(elines * 20.0, 118.0)), v.style(ui.Style { color: .Some(ink(0xffe4e6)), font: ef }))
             }
         }
 
@@ -57,48 +61,61 @@ fn draw_chat(mut v: ui.View<Msg>, look: Look, s: State, w: f32) {
         v.scroll("msgs", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 4.0, right: 4.0, bottom: 12.0 } }) { v =>
             v.col("list", ui.Box { gap: 12.0 }) { v =>
                 if s.chat.turns.is_empty() && !s.chat.busy {
-                    v.col("empty", ui.Box { gap: 10.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(RAISED)) }) }) { v =>
-                        line(mut v, "h", "Ask antify to find, tag, and download music", .Fill, type_of(17.0, HALF, TEXT))
-                        line(mut v, "p1", "Example: \"Download Kevin MacLeod - Heroic Age (CC) as MP3 with metadata\"", .Fill, type_of(14.0, REGULAR, DIM))
-                        line(mut v, "p2", "Downloads stay inside the configured library folder. Click 'Scan library' to load them into On This Computer.", .Fill, type_of(13.5, REGULAR, FAINT))
+                    v.col("empty", ui.Box { gap: 10.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(white(0.06)) }) }) { v =>
+                        line(mut v, "h", s.tr("Ask antify to find, tag, and download music", "از antify بخواهید موسیقی پیدا، تگ‌گذاری و دانلود کند"), .Fill, type_al(17.0, HALF, TEXT, al))
+                        line(mut v, "p1", s.tr("Example: \"Download Kevin MacLeod - Heroic Age (CC) as MP3 with metadata\"", "مثال: «آهنگ Kevin MacLeod - Heroic Age (CC) را با متادیتا دانلود کن»"), .Fill, type_al(14.0, REGULAR, DIM, al))
+                        line(mut v, "p2", s.tr("Downloads stay inside the configured library folder. Click 'Scan library' to load them into On This Computer.", "دانلودها داخل پوشهٔ کتابخانه ذخیره می‌شوند. برای نمایش آن‌ها روی «اسکن کتابخانه» کلیک کنید."), .Fill, type_al(13.5, REGULAR, FAINT, al))
                         if !s.chat.library_dir.is_empty() {
-                            line(mut v, "lib", "Library folder: ${s.chat.library_dir}", .Fill, type_of(13.0, REGULAR, FAINT))
+                            line(mut v, "lib", s.tr("Library folder: ${s.chat.library_dir}", "پوشهٔ کتابخانه: ${s.chat.library_dir}"), .Fill, type_al(13.0, REGULAR, FAINT, al))
                         }
                     }
                 }
                 for i in 0..s.chat.turns.len() {
                     let turn = s.chat.turns[i]
-                    let tf = ui.Font.sized(14.5, REGULAR)
+                    let turn_al = if first_strong_rtl(turn.text) { ui.TextAlign.Right } else { al }
+                    let tf = ui.Font.aligned(14.5, REGULAR, turn_al)
                     let max_bw = std.f32.min(inner * 0.88, 760.0)
                     let lines = est_lines(mut v, turn.text, tf, max_bw - 32.0)
-                    let box_h = std.f32.max(40.0, 22.0 + lines * 21.0)
-                    let _ = box_h
-                    let bg = if turn.from_user { ink(BLOOD, 0.22) } else if turn.failed { ink(0x2d0d13) } else { ink(RAISED) }
-                    let border_col = if turn.from_user { ink(BLOOD, 0.45) } else if turn.failed { ink(BLOOD, 0.5) } else { white(0.06) }
+                    let bg = if turn.from_user { ink(BLOOD, 0.22) } else if turn.failed { ink(0x2a1420) } else { ink(RAISED) }
+                    let border_col = if turn.from_user { ink(BLOOD, 0.48) } else if turn.failed { ink(0xe11d48, 0.5) } else { white(0.06) }
                     v.row_ix(i, ui.Box { justify: if turn.from_user { .End } else { .Start } }) { v =>
                         v.col("b", ui.Box { w: px(max_bw), gap: 4.0, pad: ui.Insets.xy(16.0, 10.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(bg), border_w: 1.0, border: .Some(border_col) }) }) { v =>
-                            line(mut v, "who", if turn.from_user { "You" } else if turn.failed { "antify (error)" } else { "antify AI (agy)" }, .Fill, type_of(12.0, HALF, if turn.from_user || turn.failed { BRIGHT } else { DIM }))
+                            line(mut v, "who", if turn.from_user { s.tr("You", "شما") } else if turn.failed { s.tr("antify (error)", "antify (خطا)") } else { s.tr("antify AI (agy)", "دستیار antify (agy)") }, .Fill, type_al(12.0, HALF, if turn.from_user { BRIGHT } else if turn.failed { 0xfda4af } else { DIM }, turn_al))
                             v.text_box("txt", turn.text, .Fill, px(std.f32.max(21.0, lines * 21.0)), v.style(ui.Style { color: .Some(ink(TEXT)), font: tf }))
                         }
                     }
                 }
                 if s.chat.busy {
-                    v.row("thinking", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(RAISED)) }) }) { v =>
-                        spinner(mut v, "sp", 22.0, ink(BLOOD))
-                        line(mut v, "t", "Running agy in agent-workspace… (output appears when finished)", .Fill, type_of(14.0, REGULAR, DIM))
+                    let secs = if s.chat.started_ms > 0 && s.today_ms >= s.chat.started_ms { (s.today_ms - s.chat.started_ms) / 1000 } else { 0 }
+                    let body = s.chat.live_text.trim()
+                    let live_al = if first_strong_rtl(body) { ui.TextAlign.Right } else { al }
+                    let lf = ui.Font.aligned(13.0, REGULAR, live_al)
+                    let max_bw = std.f32.min(inner * 0.88, 760.0)
+                    let llines = if body.is_empty() { 0.0 } else { est_lines(mut v, body, lf, max_bw - 32.0) }
+                    v.col("thinking", ui.Box { w: px(max_bw), gap: 8.0, pad: ui.Insets.xy(16.0, 12.0), style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(ink(BLOOD, 0.35)) }) }) { v =>
+                        v.row("hd", ui.Box { gap: 10.0, align: .Center }) { v =>
+                            spinner(mut v, "sp", 20.0, ink(BLOOD))
+                            line(mut v, "t", s.tr("Working in agent-workspace… (${secs}s)", "در حال انجام کار… (${secs} ثانیه)"), .Fill, type_al(13.5, HALF, BRIGHT, al))
+                        }
+                        if !body.is_empty() {
+                            v.text_box("live", body, .Fill, px(std.f32.clamp(llines * 19.0, 20.0, 260.0)), v.style(ui.Style { color: .Some(ink(DIM)), font: lf }))
+                        }
                     }
                 }
             }
         }
 
         // Composer bar
-        v.row("composer", ui.Box { h: px(54.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, top: 6.0, right: 8.0, bottom: 6.0 }, style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(white(0.10)) }) }) { v =>
-            v.field("input", if s.chat.busy { "Waiting for agy…" } else { "Ask for a track, playlist, or taste update…" }, s.chat.draft, ui.FieldSpec { h: px(38.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, color: .Some(ink(TEXT)), caret_ink: .Some(ink(BRIGHT)), pad: in_field(4.0, 38.0, 15.0), font: ui.Font.sized(15.0, REGULAR) }) }) { move t => .ChatDraft(t) }
-            v.on_key(.Enter, ui.Mods {}, .ChatSend)
+        // TextField always lays out from `viewport.x` with `flags = 0` on Linux, so match its alignment
+        // and keep the field height tight to the text so the caret matches glyph height cleanly.
+        v.row("composer", ui.Box { h: px(54.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 16.0, top: 8.0, right: 8.0, bottom: 8.0 }, style: v.style(ui.Style { radius: 12.0, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(white(0.10)) }) }) { v =>
             if s.chat.busy {
-                pill(mut v, "send", "Running…", "", false, .Nothing)
+                line(mut v, "waiting", s.tr("Waiting for agy…", "در انتظار پاسخ agy…"), .Fill, type_al(14.5, REGULAR, FAINT, al))
+                pill(mut v, "send", s.tr("Running…", "در حال اجرا…"), "", false, .Nothing)
             } else {
-                pill(mut v, "send", "Send", "sparkles", true, .ChatSend)
+                v.field("input", s.tr("Ask for a track, playlist, or taste update…", "نام آهنگ، پلی‌لیست یا درخواست خود را بنویسید…"), s.chat.draft, ui.FieldSpec { h: px(34.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, color: .Some(ink(TEXT)), caret_ink: .Some(ink(TEXT_SOFT)), pad: in_field(6.0, 34.0, 15.0), font: ui.Font.sized(15.0, REGULAR) }) }) { move t => .ChatDraft(t) }
+                v.on_key(.Enter, ui.Mods {}, .ChatSend)
+                pill(mut v, "send", s.tr("Send", "ارسال"), "sparkles", true, .ChatSend)
             }
         }
     }

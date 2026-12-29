@@ -1,6 +1,6 @@
 /// Background bridge between the "Ask AI" chat page and `scripts/antify-ask.sh` (`agy --print`).
-/// Honest v1: runs `std.sys.Process.run_status` on a background thread and posts the complete
-/// reply when the command exits (not chunk-by-chunk streaming). No credentials are stored or logged.
+/// Streams live tool progress and partial text via `scripts/antify-stream.py` (`--output-format stream-json`).
+/// No credentials are stored or logged.
 namespace bloodify
 
 pub struct ChatTurn {
@@ -20,29 +20,53 @@ pub struct ChatState {
     pub new_next: bool = false
     pub bridge: str = ""
     pub library_dir: str = ""
+    pub live_file: str = ""
+    pub live_text: str = ""
+    pub started_ms: i64 = 0
+    pub poll_due: bool = false
 }
 
 pub enum ToChat {
     Check
-    Ask { prompt: str, new_session: bool }
+    Ask { prompt: str, new_session: bool, live_file: str }
     Quit
 }
 
-priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+/// Collapses `.` and `..` path segments so displayed paths never show `out/antify-linux/../../`.
+pub fn clean_path(path: str) -> str {
+    let abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let _ = try parts.pop()
+            } else if !abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let joined = std.text.join(parts, "/")
+    if abs { "/$joined" } else if joined.is_empty() { "." } else { joined }
 }
 
 /// Resolves `scripts/antify-ask.sh` from `ANTIFY_BRIDGE`, cwd, or beside the running binary.
 pub fn resolve_bridge() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let from_env = std.sys.Env.var("ANTIFY_BRIDGE") ?? ""
-    if !from_env.is_empty() { return from_env }
+    if !from_env.is_empty() { return clean_path(from_env) }
     let local = "scripts/antify-ask.sh"
     if fs_exists(local) { return local }
     if (try std.sys.Process.self_path()).ok() is .Some(exe) {
         if (try std.path.parent(exe)).ok() is .Some(dir) {
-            let beside = "$dir/scripts/antify-ask.sh"
+            let beside = clean_path("$dir/scripts/antify-ask.sh")
             if fs_exists(beside) { return beside }
-            let up = "$dir/../../scripts/antify-ask.sh"
+            let up = clean_path("$dir/../../scripts/antify-ask.sh")
             if fs_exists(up) { return up }
         }
     }
@@ -50,20 +74,26 @@ pub fn resolve_bridge() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process 
 }
 
 /// Resolves the music library folder to add to antify's local folder scanner.
-pub fn resolve_library_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn resolve_library_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let from_env = std.sys.Env.var("ANTIFY_LIBRARY_DIR") ?? ""
-    if !from_env.is_empty() { return from_env }
+    if !from_env.is_empty() { return clean_path(from_env) }
     let ws = std.sys.Env.var("ANTIFY_AGENT_WORKSPACE") ?? ""
-    if !ws.is_empty() { return "$ws/library" }
+    if !ws.is_empty() { return clean_path("$ws/library") }
     let repo_lib = "agent-workspace/library"
     if fs_exists(repo_lib) { return repo_lib }
+    if (try std.sys.Process.self_path()).ok() is .Some(exe) {
+        if (try std.path.parent(exe)).ok() is .Some(dir) {
+            let up_lib = clean_path("$dir/../../agent-workspace/library")
+            if fs_exists(up_lib) { return up_lib }
+        }
+    }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     "$home/Music/antify"
 }
 
 priv fn format_chat_error(exit_code: i64, stdout: str, stderr: str, timed_out: bool) -> str {
     if timed_out {
-        return "Timed out waiting for agy (5 minute limit). Try a smaller request or check network/proxy."
+        return "Timed out waiting for agy (15 minute limit). Try a smaller request or check network/proxy."
     }
     let detail = stderr.trim()
     let combined = if detail.is_empty() { stdout.trim() } else { detail.clone() }
@@ -71,7 +101,7 @@ priv fn format_chat_error(exit_code: i64, stdout: str, stderr: str, timed_out: b
     if exit_code == 127 || low.contains("not found on path") || low.contains("command not found") {
         return "agy CLI not found. Install Antigravity CLI (agy) and run 'agy login' in a terminal."
     }
-    if low.contains("login") || low.contains("not logged in") || low.contains("unauthenticated") || low.contains("sign in") || low.contains("unauthorized") {
+    if low.contains("not logged in") || low.contains("not signed in") || low.contains("unauthenticated") || low.contains("unauthorized") || low.contains("sign in required") || low.contains("please login") || low.contains("please sign in") {
         return "agy is not signed in or authentication failed. Run 'agy login' in a terminal. Details: $combined"
     }
     if combined.is_empty() {
@@ -123,7 +153,7 @@ pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, n
                 }
                 wake()
             }
-            .Ask { prompt, new_session } => {
+            .Ask { prompt, new_session, live_file } => {
                 if !fs_exists(bridge) {
                     let _ = news.try_send(.ChatReply {
                         ok: false,
@@ -133,12 +163,22 @@ pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, n
                     wake()
                     continue
                 }
+                if !live_file.is_empty() {
+                    std.sys.Fs.write_atomic(live_file, "Starting agy…\n") ?? {}
+                }
                 let cmd = std.sys.command("bash")
-                cmd.args = if new_session { [bridge.clone(), "--new", prompt] } else { [bridge.clone(), prompt] }
+                let args: Vec<str> = [bridge.clone()]
+                if new_session { args.push("--new") }
+                if !live_file.is_empty() {
+                    args.push("--live")
+                    args.push(live_file.clone())
+                }
+                args.push(prompt)
+                cmd.args = args
                 cmd.stdout = .Capture
                 cmd.stderr = .Capture
-                // Allow up to 5 minutes for metadata lookup, yt-dlp download, ffmpeg tagging, and LRCLIB fetch.
-                cmd.timeout_ns = 300_000_000_000
+                // Allow up to 15 minutes for large parallel batch downloads, ffmpeg tagging, and LRCLIB fetch.
+                cmd.timeout_ns = 900_000_000_000
                 let res = try std.sys.Process.run_status(cmd)
                 match res {
                     .Ok(out) => {

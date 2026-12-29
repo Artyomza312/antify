@@ -1712,6 +1712,9 @@ int32_t sm_file_open(const uint8_t *path, size_t len, struct sm_file_info *info,
         }
     } else if (magic[0] == 0xFF && (magic[1] & 0xE0) == 0xE0 && (magic[1] & 0x06) == 0x02) {
         e = open_mp3(f, 0, file_size, info);
+    } else {
+        // Handle tagless MP3 files preceded by leading padding/garbage bytes.
+        e = open_mp3(f, 0, file_size, info);
     }
 
     if (e != 0) {
@@ -1781,7 +1784,10 @@ int64_t sm_file_read(struct sm_file *f, float *out, size_t samples) {
             size_t chunk = want - done;
             if (chunk > BLOCK) chunk = BLOCK;
             int64_t got = backend_read_native(f, f->native_scratch, chunk);
-            if (got < 0) return done ? (int64_t)done : got;
+            if (got < 0) {
+                f->at += done;
+                return done ? (int64_t)done : got;
+            }
             if (got == 0) break;
             mix_to_stereo(f, f->native_scratch, out + done * 2, (size_t)got);
             done += (size_t)got;
@@ -1810,6 +1816,7 @@ int64_t sm_file_read(struct sm_file *f, float *out, size_t samples) {
         int64_t lo = center - (SINC_HALF - 1);
         int64_t hi = center + SINC_HALF + 1; // exclusive
         if (!ensure_res_window(f, lo, hi)) {
+            f->at += done;
             return done ? (int64_t)done : ERR_DAMAGED;
         }
 

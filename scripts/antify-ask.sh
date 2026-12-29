@@ -6,7 +6,8 @@
 #   echo "<prompt>" | scripts/antify-ask.sh [options] -
 #
 # Options:
-#   --new, --new-session   Start a fresh agy conversation (do not pass --continue).
+#   --new, --new-session   Start a fresh agy conversation (do not pass --continue / --conversation).
+#   --live <path>          Stream live NDJSON progress (tool steps + partial reply) to <path>.
 #   --check                Verify agy binary and workspace setup without spending quota.
 #   --dry-run              Print the exact agy command that would run and exit 0.
 #   -h, --help             Show this help message.
@@ -16,8 +17,12 @@
 #   ANTIFY_LIBRARY_DIR     Override download library path (default: <workspace>/library).
 #   ANTIFY_NEW_SESSION=1   Same as --new.
 #   ANTIFY_AGY_BIN         Override path/name of agy CLI (default: agy).
+#   ANTIFY_PROXY_URL       Optional explicit proxy URL override (e.g. http://127.0.0.1:12334).
+#   ANTIFY_PROXY_PORT      Local fallback port to auto-detect if no proxy env is set (default: 12334).
 #   HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY
-#                          Passed through untouched for proxy environments (e.g. Iran).
+#                          Honored when already set (`socks://` is normalized to `socks5h://` for remote DNS).
+#                          If none are set and 127.0.0.1:<ANTIFY_PROXY_PORT> is listening, exports
+#                          HTTP/HTTPS=http://127.0.0.1:<port> and ALL_PROXY=socks5h://127.0.0.1:<port>.
 #
 # Session handling:
 #   - Tracks whether a session has been started in this workspace via a marker file:
@@ -48,15 +53,85 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-WORKSPACE="${ANTIFY_AGENT_WORKSPACE:-$REPO_ROOT/agent-workspace}"
+if [ -n "${ANTIFY_AGENT_WORKSPACE:-}" ]; then
+  WORKSPACE="$ANTIFY_AGENT_WORKSPACE"
+elif [ -d "$REPO_ROOT/agent-workspace" ]; then
+  WORKSPACE="$REPO_ROOT/agent-workspace"
+elif [ -d "$REPO_ROOT/../../agent-workspace" ]; then
+  # Handles running out/antify-linux/scripts/antify-ask.sh from outside the repo root.
+  WORKSPACE="$(cd "$REPO_ROOT/../../agent-workspace" && pwd)"
+else
+  WORKSPACE="$REPO_ROOT/agent-workspace"
+fi
 LIBRARY_DIR="${ANTIFY_LIBRARY_DIR:-$WORKSPACE/library}"
 AGY_BIN="${ANTIFY_AGY_BIN:-agy}"
 NEW_SESSION="${ANTIFY_NEW_SESSION:-0}"
+LIVE_FILE=""
 DO_CHECK=0
 DRY_RUN=0
 
+# --- Proxy setup (Hiddify / local mixed proxy on 127.0.0.1:12334) ---
+redact_proxy() {
+  local v="${1:-}"
+  if [ -z "$v" ]; then
+    printf 'none'
+    return
+  fi
+  printf '%s' "$v" | sed -E 's#(://)[^/@]+@#\1***@#'
+}
+
+tcp_open() {
+  local host="$1" port="$2"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -c '
+import socket, sys
+s = socket.socket()
+s.settimeout(0.5)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    s.close()
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+' "$host" "$port" 2>/dev/null
+}
+
+configure_proxy() {
+  local explicit="${ANTIFY_PROXY_URL:-}"
+  local port="${ANTIFY_PROXY_PORT:-12334}"
+
+  if [ -n "$explicit" ]; then
+    export HTTP_PROXY="$explicit" http_proxy="$explicit"
+    export HTTPS_PROXY="$explicit" https_proxy="$explicit"
+    export ALL_PROXY="$explicit" all_proxy="$explicit"
+    [ -z "${NO_PROXY:-}" ] && export NO_PROXY="localhost,127.0.0.1,::1"
+    [ -z "${no_proxy:-}" ] && export no_proxy="$NO_PROXY"
+  elif [ -z "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
+    if tcp_open 127.0.0.1 "$port"; then
+      export HTTP_PROXY="http://127.0.0.1:$port"
+      export http_proxy="http://127.0.0.1:$port"
+      export HTTPS_PROXY="http://127.0.0.1:$port"
+      export https_proxy="http://127.0.0.1:$port"
+      export ALL_PROXY="socks5h://127.0.0.1:$port"
+      export all_proxy="socks5h://127.0.0.1:$port"
+      [ -z "${NO_PROXY:-}" ] && export NO_PROXY="localhost,127.0.0.1,::1"
+      [ -z "${no_proxy:-}" ] && export no_proxy="$NO_PROXY"
+    fi
+  fi
+
+  # Normalize bare socks:// to socks5h:// so curl and yt-dlp resolve DNS remotely instead of hitting poisoned local DNS.
+  case "${ALL_PROXY:-}" in
+    socks://*) export ALL_PROXY="socks5h://${ALL_PROXY#socks://}" ;;
+  esac
+  case "${all_proxy:-}" in
+    socks://*) export all_proxy="socks5h://${all_proxy#socks://}" ;;
+  esac
+}
+
+configure_proxy
+
 usage() {
-  sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 PROMPT_PARTS=()
@@ -65,6 +140,10 @@ while [ $# -gt 0 ]; do
     --new|--new-session)
       NEW_SESSION=1
       shift
+      ;;
+    --live)
+      LIVE_FILE="${2:-}"
+      shift 2
       ;;
     --check)
       DO_CHECK=1
@@ -113,6 +192,7 @@ if [ "$DO_CHECK" -eq 1 ]; then
   echo "  agy:       $(command -v "$AGY_BIN") (${ver:-unknown})"
   echo "  workspace: $WORKSPACE"
   echo "  library:   $LIBRARY_DIR"
+  echo "  proxy:     https=$(redact_proxy "${HTTPS_PROXY:-${https_proxy:-}}") all=$(redact_proxy "${ALL_PROXY:-${all_proxy:-}}")"
   echo "  session:   $([ -f "$WORKSPACE/.antify-session/active" ] && echo active || echo none)"
   exit 0
 fi
@@ -129,23 +209,51 @@ fi
 
 mkdir -p "$LIBRARY_DIR" "$WORKSPACE/.antify-session"
 SESSION_FILE="$WORKSPACE/.antify-session/active"
+CONV_FILE="$WORKSPACE/.antify-session/conversation_id"
+STREAM_HELPER="$SCRIPT_DIR/antify-stream.py"
+
+if [ "$NEW_SESSION" = "1" ]; then
+  rm -f "$CONV_FILE"
+fi
 
 export ANTIFY_LIBRARY_DIR="$LIBRARY_DIR"
 export ANTIFY_AGENT_WORKSPACE="$WORKSPACE"
 
-AGY_ARGS=(
-  --print "$PROMPT"
-  --output-format text
-  --dangerously-skip-permissions
-  --add-dir "$LIBRARY_DIR"
-)
+USE_STREAM=0
+if [ -n "$LIVE_FILE" ] && [ -f "$STREAM_HELPER" ] && command -v python3 >/dev/null 2>&1; then
+  USE_STREAM=1
+fi
 
-if [ "$NEW_SESSION" != "1" ] && [ -f "$SESSION_FILE" ]; then
-  AGY_ARGS+=(--continue)
+if [ "$USE_STREAM" -eq 1 ]; then
+  AGY_ARGS=(
+    --print "$PROMPT"
+    --output-format stream-json
+    --dangerously-skip-permissions
+    --add-dir "$LIBRARY_DIR"
+  )
+else
+  AGY_ARGS=(
+    --print "$PROMPT"
+    --output-format text
+    --dangerously-skip-permissions
+    --add-dir "$LIBRARY_DIR"
+  )
+fi
+
+if [ "$NEW_SESSION" != "1" ]; then
+  if [ -s "$CONV_FILE" ]; then
+    CONV_ID="$(tr -d '[:space:]' < "$CONV_FILE")"
+    if [ -n "$CONV_ID" ]; then
+      AGY_ARGS+=(--conversation "$CONV_ID")
+    fi
+  elif [ -f "$SESSION_FILE" ]; then
+    AGY_ARGS+=(--continue)
+  fi
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  printf 'cd %q && ANTIFY_LIBRARY_DIR=%q %q' "$WORKSPACE" "$LIBRARY_DIR" "$AGY_BIN"
+  printf 'cd %q && ANTIFY_LIBRARY_DIR=%q HTTPS_PROXY=%q ALL_PROXY=%q %q' \
+    "$WORKSPACE" "$LIBRARY_DIR" "$(redact_proxy "${HTTPS_PROXY:-${https_proxy:-}}")" "$(redact_proxy "${ALL_PROXY:-${all_proxy:-}}")" "$AGY_BIN"
   printf ' %q' "${AGY_ARGS[@]}"
   printf '\n'
   exit 0
@@ -153,15 +261,20 @@ fi
 
 cd "$WORKSPACE" || exit 3
 
-# Run agy and stream stdout/stderr directly to caller.
-"$AGY_BIN" "${AGY_ARGS[@]}"
-rc=$?
+# Run agy and stream stdout/stderr directly (or via stream-json live progress helper).
+if [ "$USE_STREAM" -eq 1 ]; then
+  python3 "$STREAM_HELPER" --live "$LIVE_FILE" --conv-file "$CONV_FILE" --agy-bin "$AGY_BIN" -- "${AGY_ARGS[@]}"
+  rc=$?
+else
+  "$AGY_BIN" "${AGY_ARGS[@]}"
+  rc=$?
+fi
 
 if [ "$rc" -eq 0 ]; then
   date -u +"%Y-%m-%dT%H:%M:%SZ" > "$SESSION_FILE"
 else
-  # Provide a concise, actionable hint for common failures without leaking env/credentials.
-  echo "antify-ask: agy exited with code $rc. If not signed in, run 'agy login' in a terminal. Behind a firewall/Iran, set HTTPS_PROXY." >&2
+  # Provide a concise, actionable hint for common failures without leaking env/credentials or triggering false auth matches.
+  echo "antify-ask: agy exited with code $rc. Check network/proxy (127.0.0.1:12334) or auth status via 'agy --help'." >&2
 fi
 
 exit "$rc"

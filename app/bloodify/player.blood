@@ -76,6 +76,15 @@ pub fn Ring.part(r: Ring, from: u64, to: u64, mut out: Vec<f32>) -> u64 {
     first
 }
 
+/// Local Ogg Vorbis file decoded directly by pure-Blood `vorbis.Decoder`.
+linear struct LocalOgg {
+    fd: std.os.Fd
+    size: u64
+    data_start: u64
+    pos: u64
+    length: u64
+}
+
 /// Where a song's samples come from.
 linear struct Reel {
     ticket: u64
@@ -83,6 +92,7 @@ linear struct Reel {
     /// One, or none for a file.
     song: Vec<librespot.Song>
     file: Option<sound.File>
+    local_ogg: Option<LocalOgg>
     decoder: vorbis.Decoder
     /// The song's frame that its first sample here is.
     base: u64
@@ -148,13 +158,19 @@ pub fn Deck.new(silent: bool) -> Deck {
     }
 }
 
-priv fn Reel.close(move r: Reel) needs { sound.Mac, librespot.Web, librespot.Disk } {
-    let Reel { song, file, .. } = move r
-    for g in mut song { g.close() }
-    if move file is .Some(f) { sound.File.close(move f) }
+priv fn LocalOgg.close(move o: LocalOgg) needs { std.sys.Fs } {
+    let LocalOgg { fd, .. } = move o
+    std.sys.Fs.close_quiet(move fd)
 }
 
-pub fn Deck.close(move d: Deck) needs { sound.Mac, librespot.Web, librespot.Disk } {
+priv fn Reel.close(move r: Reel) needs { sound.Mac, librespot.Web, librespot.Disk, std.sys.Fs } {
+    let Reel { song, file, local_ogg, .. } = move r
+    for g in mut song { g.close() }
+    if move file is .Some(f) { sound.File.close(move f) }
+    if move local_ogg is .Some(o) { LocalOgg.close(move o) }
+}
+
+pub fn Deck.close(move d: Deck) needs { sound.Mac, librespot.Web, librespot.Disk, std.sys.Fs } {
     let Deck { speaker, reel, parked, .. } = move d
     if move speaker is .Some(s) { sound.Speaker.close(move s) }
     if move reel is .Some(r) { Reel.close(move r) }
@@ -166,7 +182,12 @@ priv fn Reel.put_file(mut r: Reel, move f: sound.File) needs { sound.Mac } {
     if move old is .Some(x) { sound.File.close(move x) }
 }
 
-priv fn Deck.put_reel(mut d: Deck, move r: Reel) needs { sound.Mac, librespot.Web, librespot.Disk } {
+priv fn Reel.put_ogg(mut r: Reel, move o: LocalOgg) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut r.local_ogg, .Some(move o))
+    if move old is .Some(x) { LocalOgg.close(move x) }
+}
+
+priv fn Deck.put_reel(mut d: Deck, move r: Reel) needs { sound.Mac, librespot.Web, librespot.Disk, std.sys.Fs } {
     let old = std.mem.replace(mut d.reel, .Some(move r))
     if move old is .Some(x) { Reel.close(move x) }
 }
@@ -174,9 +195,9 @@ priv fn Deck.put_reel(mut d: Deck, move r: Reel) needs { sound.Mac, librespot.We
 const SPEAKER_MOST: u64 = 10_000_000_000
 
 /// The world of the player's thread.
-pub bundle DeckWorld = { sound.Mac, librespot.Web, librespot.Disk, librespot.Journal, std.sys.Clock }
+pub bundle DeckWorld = { sound.Mac, librespot.Web, librespot.Disk, librespot.Journal, std.sys.Clock, std.sys.Fs }
 
-priv fn Deck.drop_reel(mut d: Deck) needs { sound.Mac, librespot.Web, librespot.Disk } {
+priv fn Deck.drop_reel(mut d: Deck) needs { sound.Mac, librespot.Web, librespot.Disk, std.sys.Fs } {
     let old = std.mem.replace(mut d.reel, .None)
     if move old is .Some(r) { Reel.close(move r) }
 }
@@ -307,9 +328,10 @@ priv fn Deck.obey(mut d: Deck, o: Order, ring: std.sync.Mutex<Ring>, errands: st
             if same {
                 let old = std.mem.replace(mut d.reel, .None)
                 if move old is .Some(r) {
-                    let Reel { song: g, file, .. } = move r
+                    let Reel { song: g, file, local_ogg, .. } = move r
                     song = g
                     if move file is .Some(f) { sound.File.close(move f) }
+                    if move local_ogg is .Some(o) { LocalOgg.close(move o) }
                 }
             } else {
                 d.drop_reel()
@@ -388,10 +410,147 @@ priv fn Deck.begin(mut d: Deck, w: Wanted, move song: Vec<librespot.Song>, ring:
     if w.ticket == 0 { let _ = told.try_send(.Primed) }
 }
 
+priv fn strip_file_prefix(uri: str) -> str {
+    if uri.starts_with("file:") { uri[5..].clone() } else { uri.clone() }
+}
+
+priv fn is_ogg_path(path: str) -> bool {
+    (std.path.extension(path) ?? "").lower() == "ogg"
+}
+
+priv fn ogg_le32(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() | b[i + 1].to_u64() << 8 | b[i + 2].to_u64() << 16 | b[i + 3].to_u64() << 24
+}
+
+priv fn ogg_le64(b: [u8], i: u64) -> u64 {
+    ogg_le32(b, i) | ogg_le32(b, i + 4) << 32
+}
+
+/// Scans forward from `from` (up to `max_scan` bytes) for the first `OggS` page with a valid
+/// non-negative granule position. Returns `(page_offset, granule)`.
+priv fn ogg_find_granule(fd: std.os.Fd, size: u64, from: u64, max_scan: u64) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if from >= size || size < 27 { return .None }
+    let limit = std.num.min(size, from + max_scan)
+    let pos = from
+    while pos + 27 <= limit {
+        let want = std.num.min<u64>(65_536, limit - pos)
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let got_n = (try std.sys.Fs.read_at(fd, pos, want, mut buf)).ok() ?? return .None
+        if got_n < 27 { return .None }
+        let chunk = buf.view_range(0, got_n)
+        let i: u64 = 0
+        while i + 27 <= got_n {
+            if chunk[i] == 'O' && chunk[i + 1] == 'g' && chunk[i + 2] == 'g' && chunk[i + 3] == 'S' && chunk[i + 4] == 0 {
+                let g = ogg_le64(chunk, i + 6)
+                if (g >> 63) == 0 && g > 0 {
+                    return .Some((pos + i, g))
+                }
+            }
+            i += 1
+        }
+        if got_n <= 26 { break }
+        pos += got_n - 26
+    }
+    .None
+}
+
+/// Finds the byte offset of the first Ogg audio page (after Vorbis header packets 1/3/5),
+/// skipping embedded cover art so seeking never lands inside the comment packet.
+priv fn ogg_find_data_start(fd: std.os.Fd, size: u64) -> u64 needs { std.sys.Fs } {
+    let pos: u64 = 0
+    for _ in 0u64..128 {
+        if pos + 27 > size { break }
+        let hdr = std.bytes.Bytes.with_capacity(27)
+        let got_h = (try std.sys.Fs.read_at(fd, pos, 27, mut hdr)).ok() ?? break
+        if got_h < 27 { break }
+        let hb = hdr.view_range(0, 27)
+        if hb[0] != 'O' || hb[1] != 'g' || hb[2] != 'g' || hb[3] != 'S' || hb[4] != 0 { break }
+        let g = ogg_le64(hb, 6)
+        if (g >> 63) == 0 && g > 0 { return pos }
+        let nseg = hb[26].to_u64()
+        if pos + 27 + nseg > size { break }
+        let segs = std.bytes.Bytes.with_capacity(nseg)
+        let got_s = if nseg == 0 { 0u64 } else { (try std.sys.Fs.read_at(fd, pos + 27, nseg, mut segs)).ok() ?? break }
+        if got_s < nseg { break }
+        let sb = segs.view_range(0, nseg)
+        let body: u64 = 0
+        for j in 0..nseg { body += sb[j].to_u64() }
+        pos += 27 + nseg + body
+    }
+    0
+}
+
+/// Binary-searches Ogg audio pages to find a byte offset guaranteed to lie at or slightly before `target` frame.
+priv fn ogg_seek_offset(fd: std.os.Fd, size: u64, data_start: u64, length: u64, target: u64) -> u64 needs { std.sys.Fs } {
+    if data_start >= size || length == 0 || target == 0 { return 0 }
+    if target >= length { return if size > data_start + 65_536 { size - 65_536 } else { data_start } }
+    let lo = data_start
+    let hi = size
+    let best_off = data_start
+    for _ in 0u64..20 {
+        if hi <= lo + 4096 { break }
+        let mid = lo + (hi - lo) / 2
+        match ogg_find_granule(fd, size, mid, 131_072) {
+            .Some((pg_off, pg_gran)) => {
+                if pg_gran <= target {
+                    best_off = pg_off
+                    if pg_off <= lo { break }
+                    lo = pg_off + 27
+                } else {
+                    if pg_off >= hi { hi = mid } else { hi = pg_off }
+                }
+            }
+            .None => hi = mid
+        }
+    }
+    // Step back slightly so `vorbis.Decoder.resync()` decodes one preceding page for clean MDCT overlap.
+    let margin: u64 = 32_768
+    if best_off > data_start + margin { best_off - margin } else { data_start }
+}
+
+priv fn open_local_ogg(path: str) -> LocalOgg needs { std.sys.Fs } fails { sound.Error } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { _ => fail sound.Error.Missing }
+    let size = try { std.sys.Fs.size(fd)? } catch { _ => {
+        std.sys.Fs.close_quiet(move fd)
+        fail sound.Error.Damaged { code: 0 }
+    } }
+    let length: u64 = 0
+    if size >= 27 {
+        let win = std.num.min<u64>(size, 65_536)
+        let buf = std.bytes.Bytes.with_capacity(win)
+        if (try std.sys.Fs.read_at(fd, size - win, win, mut buf)).ok() is .Some(got_n) && got_n >= 27 {
+            let tail = buf.view_range(0, got_n)
+            let i = got_n - 27
+            loop {
+                if tail[i] == 'O' && tail[i + 1] == 'g' && tail[i + 2] == 'g' && tail[i + 3] == 'S' && tail[i + 4] == 0 {
+                    let g = ogg_le64(tail, i + 6)
+                    if (g >> 63) == 0 && g > 0 {
+                        length = g
+                        break
+                    }
+                }
+                if i == 0 { break }
+                i -= 1
+            }
+        }
+    }
+    let data_start = ogg_find_data_start(fd, size)
+    LocalOgg { fd, size, data_start, pos: 0, length }
+}
+
 priv fn open_reel(ticket: u64, uri: str, move song: Vec<librespot.Song>) -> Reel needs { DeckWorld } fails { sound.Error } {
-    let file: Option<sound.File> = if uri.starts_with("file:") { .Some(sound.File.open(uri.replace("file:", ""))?) } else { .None }
+    let (file, local_ogg): (Option<sound.File>, Option<LocalOgg>) = if uri.starts_with("file:") {
+        let path = strip_file_prefix(uri)
+        if is_ogg_path(path) {
+            (.None, .Some(open_local_ogg(path)?))
+        } else {
+            (.Some(sound.File.open(path)?), .None)
+        }
+    } else {
+        (.None, .None)
+    }
     for g in mut song { if g.position() != 0 { g.seek(0) } }
-    Reel { ticket, uri: uri.clone(), song, file: move file, decoder: vorbis.Decoder.new(), base: 0, over: false }
+    Reel { ticket, uri: uri.clone(), song, file: move file, local_ogg: move local_ogg, decoder: vorbis.Decoder.new(), base: 0, over: false }
 }
 
 priv fn Deck.seek(mut d: Deck, ms: u64, ring: std.sync.Mutex<Ring>) needs { DeckWorld } {
@@ -416,6 +575,25 @@ priv fn Deck.seek(mut d: Deck, ms: u64, ring: std.sync.Mutex<Ring>) needs { Deck
                 r.decoder = vorbis.Decoder.new()
             }
             if frame > 0 { r.decoder.skip_to(frame) }
+        }
+        let ogg_taken = std.mem.replace(mut r.local_ogg, .None)
+        if move ogg_taken is .Some(o) {
+            let target = if o.length > 0 { std.num.min(frame, o.length) } else { frame }
+            if ms < 400 || o.data_start == 0 || r.decoder.info() is .None {
+                o.pos = 0
+                r.decoder = vorbis.Decoder.new()
+            } else {
+                let off = ogg_seek_offset(o.fd, o.size, o.data_start, o.length, target)
+                if off <= o.data_start {
+                    o.pos = 0
+                    r.decoder = vorbis.Decoder.new()
+                } else {
+                    o.pos = off
+                    r.decoder.resync()
+                }
+            }
+            if target > 0 { r.decoder.skip_to(target) }
+            r.put_ogg(move o)
         }
         let mended = std.mem.replace(mut r.file, .None)
         if move mended is .Some(f) {
@@ -456,7 +634,7 @@ priv fn Reel.read(mut r: Reel, mut block: Vec<f32>, mut piece: Vec<u8>) -> Got n
             .Err(e) => fail Broken { why: "$e", passing: false }
         }
     }
-    if r.song.is_empty() { return .Over }
+    if r.song.is_empty() && r.local_ogg is .None { return .Over }
     let out: Got = .Waiting
     let bad: Option<Broken> = .None
     loop {
@@ -474,6 +652,36 @@ priv fn Reel.read(mut r: Reel, mut block: Vec<f32>, mut piece: Vec<u8>) -> Got n
                 break
             }
             .NeedMore => {
+                if r.local_ogg is .Some(_) {
+                    let ogg_taken = std.mem.replace(mut r.local_ogg, .None)
+                    if move ogg_taken is .Some(o) {
+                        if o.pos >= o.size {
+                            r.decoder.finish()
+                            r.put_ogg(move o)
+                        } else {
+                            let want = std.num.min<u64>(16_384, o.size - o.pos)
+                            let chunk = std.bytes.Bytes.with_capacity(want)
+                            let rd = try std.sys.Fs.read_at(o.fd, o.pos, want, mut chunk)
+                            match rd {
+                                .Ok(n) => {
+                                    if n == 0 {
+                                        r.decoder.finish()
+                                    } else {
+                                        o.pos += n
+                                        r.decoder.feed(chunk.view_range(0, n))
+                                    }
+                                    r.put_ogg(move o)
+                                }
+                                .Err(e) => {
+                                    r.put_ogg(move o)
+                                    bad = .Some(Broken { why: "Could not read file ($e)", passing: false })
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
                 let read = try { r.song[0].read(mut piece)? } catch { e => {
                     bad = .Some(Broken { why: say_error(e), passing: e.is_passing() })
                     break
@@ -535,8 +743,9 @@ pub fn Deck.fill(mut d: Deck, ring: std.sync.Mutex<Ring>, errands: std.sync.Chan
                 }
                 .Err(b) => {
                     let ticket = r.ticket
-                    let Reel { song, file, uri, .. } = move r
+                    let Reel { song, file, local_ogg, uri, .. } = move r
                     if move file is .Some(f) { sound.File.close(move f) }
+                    if move local_ogg is .Some(o) { LocalOgg.close(move o) }
                     if (try song.pop()).ok() is .Some(x) {
                         if b.passing && x.position() > 0 {
                             // It goes on from here when the network is back.
@@ -564,6 +773,7 @@ priv fn Deck.follow(mut d: Deck, move old: Reel, told: std.sync.Channel<Told>) -
         if !song.is_empty() || uri.starts_with("file:") {
             let made = try { Option.Some(open_reel(ticket, uri, move song)?) } catch { e => {
                 let _ = told.try_send(.Failed { ticket, why: "$e", passing: false, refused: .No })
+                d.next = .None
                 .None
             } }
             if move made is .Some(r) {

@@ -3,10 +3,12 @@
 // or a live desktop environment (Wayland/X11, D-Bus MPRIS, Metal/IOSurface).
 #define _GNU_SOURCE
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -17,6 +19,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -48,7 +51,7 @@ void bl_wake(void) {
     void (*f)(void) = atomic_load(&g_hook);
     if (f) f();
     uint64_t h = atomic_load(&g_host);
-    if (h && !atomic_exchange(&g_pending, true)) {
+    if (h && !atomic_load_explicit(&g_pending, memory_order_relaxed) && !atomic_exchange(&g_pending, true)) {
         (void)blood_ui_post_event(h, 0x5001, 0, 0, 0);
     }
 }
@@ -350,6 +353,111 @@ int32_t bl_setup(uint64_t host) {
     return 1;
 }
 
+// ---- built-in local proxy configuration (Hiddify / mixed HTTP+SOCKS5 on 127.0.0.1:12334)
+
+static bool tcp_open_local(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        close(fd);
+        return true;
+    }
+    if (errno != EINPROGRESS) {
+        close(fd);
+        return false;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+    int pr = poll(&pfd, 1, 300);
+    bool ok = false;
+    if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+            ok = true;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static void normalize_socks_env(const char *name) {
+    const char *v = getenv(name);
+    if (!v || strncmp(v, "socks://", 8) != 0) return;
+    size_t rest_len = strlen(v + 8);
+    char *buf = malloc(10 + rest_len + 1);
+    if (!buf) return;
+    memcpy(buf, "socks5h://", 10);
+    memcpy(buf + 10, v + 8, rest_len + 1);
+    setenv(name, buf, 1);
+    free(buf);
+}
+
+static bool any_proxy_env_set(void) {
+    static const char *const names[] = {
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (env_nonempty(names[i])) return true;
+    }
+    return false;
+}
+
+// Runs once on the main thread inside bl_alone(), before any worker thread starts,
+// so libcurl/librespot, cover fetches, and child processes (antify-ask.sh -> agy -> yt-dlp)
+// all inherit the proxy configuration automatically.
+static void ensure_proxy_env(void) {
+    static bool configured = false;
+    if (configured) return;
+    configured = true;
+    const char *explicit_url = getenv("ANTIFY_PROXY_URL");
+    if (explicit_url && explicit_url[0] != '\0') {
+        setenv("HTTP_PROXY", explicit_url, 1);
+        setenv("http_proxy", explicit_url, 1);
+        setenv("HTTPS_PROXY", explicit_url, 1);
+        setenv("https_proxy", explicit_url, 1);
+        setenv("ALL_PROXY", explicit_url, 1);
+        setenv("all_proxy", explicit_url, 1);
+        if (!env_nonempty("NO_PROXY")) setenv("NO_PROXY", "localhost,127.0.0.1,::1", 1);
+        if (!env_nonempty("no_proxy")) setenv("no_proxy", getenv("NO_PROXY"), 1);
+    } else if (!any_proxy_env_set()) {
+        uint16_t port = 12334;
+        const char *port_env = getenv("ANTIFY_PROXY_PORT");
+        if (port_env && port_env[0] != '\0') {
+            char *end = NULL;
+            long parsed = strtol(port_env, &end, 10);
+            if (end && *end == '\0' && parsed > 0 && parsed <= 65535) {
+                port = (uint16_t)parsed;
+            }
+        }
+        if (tcp_open_local(port)) {
+            char http_url[64];
+            char socks_url[64];
+            snprintf(http_url, sizeof(http_url), "http://127.0.0.1:%u", (unsigned)port);
+            snprintf(socks_url, sizeof(socks_url), "socks5h://127.0.0.1:%u", (unsigned)port);
+            setenv("HTTP_PROXY", http_url, 1);
+            setenv("http_proxy", http_url, 1);
+            setenv("HTTPS_PROXY", http_url, 1);
+            setenv("https_proxy", http_url, 1);
+            setenv("ALL_PROXY", socks_url, 1);
+            setenv("all_proxy", socks_url, 1);
+            if (!env_nonempty("NO_PROXY")) setenv("NO_PROXY", "localhost,127.0.0.1,::1", 1);
+            if (!env_nonempty("no_proxy")) setenv("no_proxy", getenv("NO_PROXY"), 1);
+            fprintf(stderr, "antify: proxy auto-enabled (%s, ALL_PROXY=%s)\n", http_url, socks_url);
+        } else {
+            fprintf(stderr, "antify: warning: no local proxy detected on 127.0.0.1:%u (start VPN or set ANTIFY_PROXY_URL)\n", (unsigned)port);
+        }
+    }
+    // Bare socks:// resolves DNS locally and breaks TLS for curl/yt-dlp behind filtered networks.
+    normalize_socks_env("ALL_PROXY");
+    normalize_socks_env("all_proxy");
+}
+
 // Single-instance lockfile via flock(LOCK_EX | LOCK_NB).
 // Held open for the process lifetime; released automatically by the kernel on exit.
 static int g_lock_fd = -1;
@@ -361,6 +469,7 @@ int32_t bl_alone(void) {
     pthread_mutex_lock(&g_lock_mu);
     if (g_lock_fd >= 0 && g_lock_pid == self) {
         pthread_mutex_unlock(&g_lock_mu);
+        ensure_proxy_env();
         return 1;
     }
     char path[PATH_MAX];
@@ -373,11 +482,13 @@ int32_t bl_alone(void) {
     }
     if (written <= 0 || (size_t)written >= sizeof(path)) {
         pthread_mutex_unlock(&g_lock_mu);
+        ensure_proxy_env();
         return 1;
     }
     int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         pthread_mutex_unlock(&g_lock_mu);
+        ensure_proxy_env();
         return 1;
     }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -385,11 +496,13 @@ int32_t bl_alone(void) {
         close(fd);
         pthread_mutex_unlock(&g_lock_mu);
         if (err == EWOULDBLOCK || err == EAGAIN) return 0;
+        ensure_proxy_env();
         return 1;
     }
     g_lock_fd = fd;
     g_lock_pid = self;
     pthread_mutex_unlock(&g_lock_mu);
+    ensure_proxy_env();
     return 1;
 }
 
@@ -655,6 +768,10 @@ static void copy_bounded(char *dst, size_t cap, const uint8_t *src, uint64_t n) 
         return;
     }
     size_t len = (n < cap - 1) ? (size_t)n : (cap - 1);
+    // Avoid slicing a multi-byte UTF-8 sequence (e.g. Persian/Arabic) mid-codepoint.
+    if (n >= cap) {
+        while (len > 0 && (src[len] & 0xC0u) == 0x80u) len--;
+    }
     memcpy(dst, src, len);
     dst[len] = '\0';
 }
@@ -684,9 +801,9 @@ void bl_now(const uint8_t *name, uint64_t nn, const uint8_t *by, uint64_t bn, co
                              g_now.length != length;
         if (track_changed) {
             g_now.track_seq++;
-            memcpy(g_now.name, new_name, sizeof(g_now.name));
-            memcpy(g_now.by, new_by, sizeof(g_now.by));
-            memcpy(g_now.album, new_album, sizeof(g_now.album));
+            memcpy(g_now.name, new_name, strlen(new_name) + 1);
+            memcpy(g_now.by, new_by, strlen(new_by) + 1);
+            memcpy(g_now.album, new_album, strlen(new_album) + 1);
             g_now.length = length;
             changed = true;
         }
@@ -700,21 +817,10 @@ void bl_now(const uint8_t *name, uint64_t nn, const uint8_t *by, uint64_t bn, co
 }
 
 void bl_art(const uint8_t *rgba, uint64_t n, uint32_t side) {
-    pthread_mutex_lock(&g_now_mu);
-    free(g_now.art_rgba);
-    g_now.art_rgba = NULL;
-    g_now.art_len = 0;
-    g_now.art_side = 0;
-    if (rgba && side > 0 && side <= 4096 && n == (uint64_t)side * (uint64_t)side * 4u) {
-        uint8_t *copy = (uint8_t *)malloc((size_t)n);
-        if (copy) {
-            memcpy(copy, rgba, (size_t)n);
-            g_now.art_rgba = copy;
-            g_now.art_len = (size_t)n;
-            g_now.art_side = side;
-        }
-    }
-    pthread_mutex_unlock(&g_now_mu);
+    // MPRIS on Linux does not export mpris:artUrl yet; skip the dead ~692 KB RGBA copy.
+    (void)rgba;
+    (void)n;
+    (void)side;
 }
 
 static const gchar g_mpris_xml[] =
@@ -785,7 +891,7 @@ static double mpris_position_locked(void) {
     return pos;
 }
 
-static GVariant *mpris_build_metadata(void) {
+static GVariant *mpris_build_metadata(int32_t *out_state) {
     GVariantBuilder b;
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
 
@@ -794,10 +900,11 @@ static GVariant *mpris_build_metadata(void) {
     uint64_t seq = g_now.track_seq;
     double length = g_now.length;
     char name[512], by[512], album[512];
-    memcpy(name, g_now.name, sizeof(name));
-    memcpy(by, g_now.by, sizeof(by));
-    memcpy(album, g_now.album, sizeof(album));
+    memcpy(name, g_now.name, strlen(g_now.name) + 1);
+    memcpy(by, g_now.by, strlen(g_now.by) + 1);
+    memcpy(album, g_now.album, strlen(g_now.album) + 1);
     pthread_mutex_unlock(&g_now_mu);
+    if (out_state) *out_state = state;
 
     char track_id[96];
     if (state == 0 || name[0] == '\0') {
@@ -814,14 +921,20 @@ static GVariant *mpris_build_metadata(void) {
                               g_variant_new_int64((gint64)(length * 1e6)));
     }
     if (name[0] != '\0') {
-        g_variant_builder_add(&b, "{sv}", "xesam:title", g_variant_new_string(name));
+        gchar *safe_name = g_utf8_make_valid(name, -1);
+        g_variant_builder_add(&b, "{sv}", "xesam:title", g_variant_new_string(safe_name));
+        g_free(safe_name);
     }
     if (by[0] != '\0') {
-        const gchar *artists[] = { by, NULL };
+        gchar *safe_by = g_utf8_make_valid(by, -1);
+        const gchar *artists[] = { safe_by, NULL };
         g_variant_builder_add(&b, "{sv}", "xesam:artist", g_variant_new_strv(artists, 1));
+        g_free(safe_by);
     }
     if (album[0] != '\0') {
-        g_variant_builder_add(&b, "{sv}", "xesam:album", g_variant_new_string(album));
+        gchar *safe_album = g_utf8_make_valid(album, -1);
+        g_variant_builder_add(&b, "{sv}", "xesam:album", g_variant_new_string(safe_album));
+        g_free(safe_album);
     }
     return g_variant_builder_end(&b);
 }
@@ -925,7 +1038,7 @@ static GVariant *mpris_player_get_prop(GDBusConnection *conn, const gchar *sende
         pthread_mutex_unlock(&g_now_mu);
         return g_variant_new_string(mpris_status_str(state));
     }
-    if (g_strcmp0(prop, "Metadata") == 0) return mpris_build_metadata();
+    if (g_strcmp0(prop, "Metadata") == 0) return mpris_build_metadata(NULL);
     if (g_strcmp0(prop, "Position") == 0) {
         pthread_mutex_lock(&g_now_mu);
         double pos = mpris_position_locked();
@@ -952,20 +1065,19 @@ static gboolean mpris_emit_changed_cb(gpointer user_data) {
     pthread_mutex_unlock(&g_mpris_mu);
     if (!conn) return G_SOURCE_REMOVE;
 
-    pthread_mutex_lock(&g_now_mu);
-    int32_t state = g_now.state;
-    pthread_mutex_unlock(&g_now_mu);
+    int32_t state = 0;
+    GVariant *meta = mpris_build_metadata(&state);
 
     GVariantBuilder changed;
     g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&changed, "{sv}", "PlaybackStatus", g_variant_new_string(mpris_status_str(state)));
-    g_variant_builder_add(&changed, "{sv}", "Metadata", mpris_build_metadata());
+    g_variant_builder_add(&changed, "{sv}", "Metadata", meta);
     const gchar *invalidated[] = { NULL };
 
     (void)g_dbus_connection_emit_signal(
         conn, NULL, "/org/mpris/MediaPlayer2",
         "org.freedesktop.DBus.Properties", "PropertiesChanged",
-        g_variant_new("(sa{sv}as)", "org.mpris.MediaPlayer2.Player", &changed, invalidated),
+        g_variant_new("(sa{sv}^as)", "org.mpris.MediaPlayer2.Player", &changed, invalidated),
         NULL);
 
     g_object_unref(conn);

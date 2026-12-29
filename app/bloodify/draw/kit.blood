@@ -18,6 +18,20 @@ pub fn Type.title_scale(t: Type) -> f32 { match t { .System => 0.8, .Geist => 0.
 
 /// Gives the window its type. `dir` holds the fonts that come with the app; they are under the Open Font License.
 pub fn set_type(mut sh: ui.Window, t: Type, dir: str) needs { ui.WindowHost } {
+    if std.os.target() is .Linux {
+        // Use Arad (OFL) as primary face on Linux so HarfBuzz shapes Persian glyphs connected
+        // alongside Latin text without falling back to unshaped glyphs.
+        let arad_ok = sh.font(REGULAR, "$dir/arad-regular.ttf", 0)
+        if arad_ok {
+            let _ = sh.font(MEDIUM, "$dir/arad-medium.ttf", 1)
+            let _ = sh.font(HALF, "$dir/arad-half.ttf", 2)
+            let _ = sh.font(BOLD, "$dir/arad-bold.ttf", 3)
+            let _ = sh.font(DIGITS, "$dir/arad-regular.ttf", 0)
+            let _ = sh.font(TITLES, "$dir/arad-bold.ttf", 3)
+            let _ = sh.font_features(DIGITS, "tnum")
+            return
+        }
+    }
     let system = ".AppleSystemUIFont"
     for (face, weight, file) in [(REGULAR, 0u8, "regular"), (MEDIUM, 1, "medium"), (HALF, 2, "half"), (BOLD, 3, "bold"), (DIGITS, 0, "regular")] {
         if !(t is .Geist | .SerifGeist) || !sh.font(face, "$dir/geist-$file.ttf", weight) { let _ = sh.font(face, system, weight) }
@@ -31,15 +45,22 @@ fn ink(rgb: u32, a: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, a) }
 /// White as thin as it looks: colours are blended as light, where a tenth of white is a third of the way up to it.
 fn white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a * a) }
 
-/// Nearly black, a little warm.
-const BACK: u32 = 0x0a0708
-const RAISED: u32 = 0x171213
-const TEXT: u32 = 0xf6f0f0
-const DIM: u32 = 0xb5aaac
-const FAINT: u32 = 0x8b7f81
-/// Blood: what is chosen, what plays, what is loved. Nothing else.
-const BLOOD: u32 = 0xe0122f
-const BRIGHT: u32 = 0xff3550
+/// LearnPad "Slate Minimal" dark theme palette.
+const BACK: u32 = 0x090d16
+const SIDE_BG: u32 = 0x0f172a
+const PANEL_BG: u32 = 0x151e30
+const RAISED: u32 = 0x1a2235
+const SUBTLE: u32 = 0x131a2a
+const TIP_BG: u32 = 0x1e293b
+const TEXT: u32 = 0xf8fafc
+const TEXT_SOFT: u32 = 0xe2e8f0
+const DIM: u32 = 0x94a3b8
+const FAINT: u32 = 0x8092aa
+/// Primary accent (cyan #06B6D4): active selection, playback progress, and highlights.
+const BLOOD: u32 = 0x06b6d4
+const BRIGHT: u32 = 0x22d3ee
+const ACCENT_DARK: u32 = 0x0891b2
+const ON_ACCENT: u32 = 0x020617
 
 /// What `draw` reads besides the state: pictures that have been loaded. Where the song is stands in the state alone: a click
 /// changes it and is drawn in the same breath.
@@ -82,7 +103,7 @@ fn sign(mut v: ui.View<Msg>, look: Look, key: str, name: str, box: f32, size: f3
 /// The heart that likes a song, or takes it back.
 fn heart(mut v: ui.View<Msg>, look: Look, s: State, key: str, on: bool, box: f32, size: f32, move msg: Msg) {
     let hot = !s.rolling && v.hover_within(v.scope_id().child(key))
-    let label: str = if on { "Unlike" } else { "Like" }
+    let label: str = if on { s.tr("Unlike", "حذف پسند") } else { s.tr("Like", "پسندیدن") }
     v.stack(key, ui.Box { w: px(box), h: px(box) }) { v =>
         unseen(mut v, "b", label, ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.09)), pressed_bg: .Some(white(0.16)) }, msg)
         sign(mut v, look, "i", if on { "heart" } else { "hollow" }, box, size, if on { if hot { BRIGHT } else { BLOOD } } else if hot { TEXT } else { DIM }, true)
@@ -102,7 +123,7 @@ fn bits(x: f32) -> u64 { std.f32.to_bits(x).to_u64() }
 /// What any part of the window may depend on. Everything that is done or told counts in `stirs`; what is left out there is
 /// here, or drawn apart from the parts that are replayed.
 fn State.window_stamp(s: State, look: Look) -> Vec<u64> {
-    [if s.rolling { s.roll * 2 + 1 } else { 0 }, (s.today_ms / 3_600_000).to_u64(), bits(look.k), s.stirs, s.lib.rev, s.browse_rev, look.covers.rev, bits(look.fade), bits(look.wide), s.playing, if s.play.on { 1 } else { 0 }, if s.play.loading { 1 } else { 0 }, bits(s.w), bits(s.h)]
+    [if s.rolling { s.roll * 2 + 1 } else { 0 }, (s.today_ms / 3_600_000).to_u64(), bits(look.k), s.stirs, s.lib.rev, s.browse_rev, look.covers.rev, bits(look.fade), bits(look.wide), s.playing, if s.play.on { 1 } else { 0 }, if s.play.loading { 1 } else { 0 }, bits(s.w), bits(s.h), if s.lang is .Fa { 1 } else { 0 }]
 }
 
 /// Whether parts of the window may be replayed: not while something is dragged, or a field is written in.
@@ -114,6 +135,7 @@ fn State.replays(s: State) -> bool {
 fn px(n: f32) -> ui.Sizing { .Fixed { pt: n } }
 
 fn type_of(size: f32, face: u8, rgb: u32) -> ui.Style { ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(size, face) } }
+fn type_al(size: f32, face: u8, rgb: u32, align: ui.TextAlign) -> ui.Style { ui.Style { color: .Some(ink(rgb)), font: ui.Font.aligned(size, face, align) } }
 
 /// The room beside and above the text of a field `h` high. The toolkit makes the caret and what is chosen as high as what is
 /// left: as high as the letters with what hangs below them.
@@ -647,9 +669,29 @@ fn key_of(label: str) -> str {
     if std.os.target() is .Linux {
         // The primary modifier is Control here, not Command, and Delete is Del.
         return match label {
-            "Play" | "Pause" => "Space", "Next" => "Ctrl+→", "Previous" => "Ctrl+←", "Shuffle" | "Shuffle is on" => "S", "Repeat" => "R", "Mute" => "M", "Add to playlist" => "A", "Lyrics" => "L", "Queue" => "Q", "Equalizer" => "E", "Now playing" => "P",
-            "Visualizer" | "Back to the library" => "V", "Commands" => "Ctrl+K", "New playlist" => "Ctrl+N", "Find in this list" => "Ctrl+F", "Back" => "Ctrl+[", "Forward" => "Ctrl+]", "Full screen" => "F11", "Sliders" => "O", "The next visual" => "N",
-            "Delete" => "Del", "Settings" => "Ctrl+,", _ => "",
+            "Play" | "Pause" | "پخش" | "توقف" => "Space"
+            "Next" | "بعدی" => "Ctrl+→"
+            "Previous" | "قبلی" => "Ctrl+←"
+            "Shuffle" | "Shuffle is on" | "پخش تصادفی" | "پخش تصادفی روشن است" => "S"
+            "Repeat" | "تکرار" => "R"
+            "Mute" | "بی‌صدا" => "M"
+            "Add to playlist" | "افزودن به پلی‌لیست" => "A"
+            "Lyrics" | "متن آهنگ" => "L"
+            "Queue" | "صف پخش" => "Q"
+            "Equalizer" | "اکولایزر" => "E"
+            "Now playing" | "در حال پخش" => "P"
+            "Visualizer" | "Back to the library" | "ویژوالایزر" | "بازگشت به کتابخانه" => "V"
+            "Commands" | "دستورها" => "Ctrl+K"
+            "New playlist" | "پلی‌لیست جدید" => "Ctrl+N"
+            "Find in this list" | "جستجو در این لیست" => "Ctrl+F"
+            "Back" | "بازگشت" => "Ctrl+["
+            "Forward" | "جلو" => "Ctrl+]"
+            "Full screen" | "تمام‌صفحه" => "F11"
+            "Sliders" | "تنظیمات تصویر" => "O"
+            "The next visual" | "ویژوالایزر بعدی" => "N"
+            "Delete" | "حذف" => "Del"
+            "Settings" | "تنظیمات" => "Ctrl+,"
+            _ => "",
         }
     }
     match label {
@@ -679,12 +721,12 @@ fn switch(mut v: ui.View<Msg>, way: Way, key: str, name: str, label: str, lit: L
 
 /// A pill with words in it.
 fn pill(mut v: ui.View<Msg>, key: str, label: str, symbol_name: str, strong: bool, move msg: Msg) {
-    let fg = if strong { 0xffffffu32 } else { TEXT }
+    let fg = if strong { ON_ACCENT } else { TEXT }
     let st = v.style(ui.Style {
         corners: .Capsule
         bg: .Some(if strong { ink(BLOOD) } else { white(0.09) })
         hover_bg: .Some(if strong { ink(BRIGHT) } else { white(0.15) })
-        pressed_bg: .Some(if strong { ink(0xb80d24) } else { white(0.2) })
+        pressed_bg: .Some(if strong { ink(ACCENT_DARK) } else { white(0.2) })
     })
     v.row(key, ui.Box { w: .Hug, h: px(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: st }) { v =>
         v.on_click(msg)
@@ -696,7 +738,7 @@ fn pill(mut v: ui.View<Msg>, key: str, label: str, symbol_name: str, strong: boo
 /// A picture with round corners, or what stands for one that is missing or on its way.
 fn cover(mut v: ui.View<Msg>, look: Look, key: str, url: str, name: str, size: f32, radius: f32) {
     if url == LIKED {
-        v.stack(key, ui.Box { w: px(size), h: px(size), style: v.style(ui.Style { radius, gradient: .Some(ui.Gradient { from: ink(BRIGHT), to: ink(0x4a0612), vertical: true }) }) }) { v =>
+        v.stack(key, ui.Box { w: px(size), h: px(size), style: v.style(ui.Style { radius, gradient: .Some(ui.Gradient { from: ink(BRIGHT), to: ink(0x0c4a6e), vertical: true }) }) }) { v =>
             v.decorative()
             sign(mut v, look, "h", "heart", size, size * 0.42, 0xffffff, true)
         }
@@ -712,17 +754,17 @@ fn cover(mut v: ui.View<Msg>, look: Look, key: str, url: str, name: str, size: f
         return
     }
     let c = look.covers.get(url, size > 64.0)
-    let st = v.style(ui.Style { radius, clip_children: true, bg: .Some(ink(0x1d1617)) })
+    let st = v.style(ui.Style { radius, clip_children: true, bg: .Some(ink(TIP_BG)) })
     v.stack(key, ui.Box { w: px(size), h: px(size), style: st }) { v =>
         v.decorative()
         if !c.is_none() {
             v.image("i", ui.Size { w: size, h: size }, c)
         } else if url.is_empty() {
-            // Its own first letter on a red of its own.
+            // Its own first letter on a slate/cyan gradient.
             let n: u64 = 7
             for i in 0..name.len() { n = (n * 31 + name.byte(i).to_u64()) % 997 }
-            let deep = [0x5c0a18u32, 0x7a0d1f, 0x3d0a14, 0x8a1226, 0x4a1020, 0x2c0c12][n % 6]
-            let lit = [0xc1122fu32, 0xe0383f, 0x8a1230, 0xd9502f, 0xa3123f, 0x7a1a24][n / 6 % 6]
+            let deep = [0x0c4a6eu32, 0x0f766e, 0x1e3a5f, 0x1e293b, 0x155e75, 0x0f172a][n % 6]
+            let lit = [0x06b6d4u32, 0x14b8a6, 0x0284c7, 0x334155, 0x0891b2, 0x1d4ed8][n / 6 % 6]
             v.rect("g", ui.Box { h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(lit), to: ink(deep), vertical: true }) }) })
             if size >= 32.0 {
                 let end = name.floor_char_boundary(std.num.min(4, name.len()))
