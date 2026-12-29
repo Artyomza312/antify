@@ -159,6 +159,27 @@ pub fn run_app_linux(move mode: Mode, each: (u64, State) -> bool) -> u8 needs { 
     out
 }
 
+/// Applies `s.proxy_*` to the process environment (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`ANTIFY_PROXY_*`)
+/// and probes TCP reachability for the Settings badge. Always runs on the main thread.
+priv fn State.apply_proxy_now(mut s: State) needs { MacWindow } {
+    if !s.proxy_on {
+        let _ = MacWindow.set_proxy(0, "", 0)
+        s.proxy_status = 2
+        return
+    }
+    let host = if s.proxy_host.trim().is_empty() { "127.0.0.1" } else { s.proxy_host.trim() }
+    let port = std.num.parse_u64(s.proxy_port.trim()) ?? 0
+    if port < 1 || port > 65535 {
+        s.proxy_status = -2
+        return
+    }
+    if MacWindow.set_proxy(1, host, port.to_i32()) == 0 {
+        s.proxy_status = -2
+        return
+    }
+    s.proxy_status = if MacWindow.probe_proxy(host, port.to_i32()) != 0 { 1 } else { -1 }
+}
+
 priv fn run_app_body(
     move mode: Mode, d: Dirs, began: u64, news: std.sync.Channel<News>, told: std.sync.Channel<Told>, deck: std.sync.Channel<ToPlayer>, late: std.sync.Channel<ToPlayer>, library: std.sync.Channel<ToLibrary>, chores: std.sync.Channel<Chore>,
     painted: std.sync.Channel<Painted>, solo: std.sync.Channel<ToSolo>, screen: std.sync.Channel<ToScreen>, now: std.sync.Mutex<Now>, ring: std.sync.Mutex<Ring>, frame: std.sync.Mutex<Frame>, linux_frame: std.sync.Mutex<LinuxFrame>, each: (u64, State) -> bool,
@@ -171,6 +192,7 @@ priv fn run_app_body(
         // Read first: the session is opened with the song from the last time.
         let s = State.started(d.state)
         s.chat.live_file = "${d.cache}/chat-live.txt"
+        s.apply_proxy_now()
         // Asked for before anything else, so that it is the first thing the session does.
         if s.restored() is .Some((uri, ms)) { let _ = deck.try_send(.Prime { uri, ms }) }
         let first = if s.restored() is .Some((uri, _)) { uri } else { "" }
@@ -446,6 +468,11 @@ priv fn window_loop(
         // What the state wants of the others
         if s.asks.any({ a => a is .Library }) { look.covers.forget_missing() }
         s.for_solo(solo, mut l.solo_nth)
+        if s.proxy_dirty {
+            s.proxy_dirty = false
+            s.apply_proxy_now()
+            changed = true
+        }
         let chat_asks = std.mem.replace(mut s.chat_asks, [])
         for ca in move chat_asks { let _ = chat.try_send(ca) }
         if s.chat.poll_due {

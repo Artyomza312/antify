@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -355,35 +356,143 @@ int32_t bl_setup(uint64_t host) {
 
 // ---- built-in local proxy configuration (Hiddify / mixed HTTP+SOCKS5 on 127.0.0.1:12334)
 
-static bool tcp_open_local(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc == 0) {
+static bool tcp_open_host(const char *host, uint16_t port, int timeout_ms) {
+    if (!host || host[0] == '\0' || port == 0) return false;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_s, &hints, &res) != 0 || !res) return false;
+
+    bool ok = false;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) continue;
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            close(fd);
+            ok = true;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+                    ok = true;
+                    close(fd);
+                    break;
+                }
+            }
+        }
         close(fd);
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+static bool tcp_open_local(uint16_t port) {
+    return tcp_open_host("127.0.0.1", port, 300);
+}
+
+static bool clean_proxy_host(const uint8_t *host, uint64_t host_len, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return false;
+    if (!host || host_len == 0) {
+        if (out_cap < 10) return false;
+        strcpy(out, "127.0.0.1");
         return true;
     }
-    if (errno != EINPROGRESS) {
-        close(fd);
-        return false;
+    uint64_t lo = 0, hi = host_len;
+    while (lo < hi && (host[lo] == ' ' || host[lo] == '\t' || host[lo] == '\r' || host[lo] == '\n')) lo++;
+    while (hi > lo && (host[hi - 1] == ' ' || host[hi - 1] == '\t' || host[hi - 1] == '\r' || host[hi - 1] == '\n')) hi--;
+    if (lo == hi) {
+        if (out_cap < 10) return false;
+        strcpy(out, "127.0.0.1");
+        return true;
     }
-    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-    int pr = poll(&pfd, 1, 300);
-    bool ok = false;
-    if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
-        int err = 0;
-        socklen_t len = sizeof(err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
-            ok = true;
-        }
+    // Strip optional surrounding brackets on IPv6 literals.
+    if (hi - lo >= 2 && host[lo] == '[' && host[hi - 1] == ']') {
+        lo++;
+        hi--;
     }
-    close(fd);
-    return ok;
+    uint64_t n = hi - lo;
+    if (n == 0 || n >= out_cap) return false;
+    for (uint64_t i = 0; i < n; i++) {
+        unsigned char c = host[lo + i];
+        if (c <= 0x20 || c >= 0x7f || c == '/' || c == '@' || c == '?' || c == '#' || c == '\\') return false;
+        out[i] = (char)c;
+    }
+    out[n] = '\0';
+    return true;
+}
+
+static void clear_proxy_env(void) {
+    unsetenv("HTTP_PROXY");
+    unsetenv("http_proxy");
+    unsetenv("HTTPS_PROXY");
+    unsetenv("https_proxy");
+    unsetenv("ALL_PROXY");
+    unsetenv("all_proxy");
+    unsetenv("FTP_PROXY");
+    unsetenv("ftp_proxy");
+}
+
+static void set_proxy_urls(const char *host, uint16_t port) {
+    char http_url[320];
+    char socks_url[320];
+    bool is_v6 = strchr(host, ':') != NULL;
+    if (is_v6) {
+        snprintf(http_url, sizeof(http_url), "http://[%s]:%u", host, (unsigned)port);
+        snprintf(socks_url, sizeof(socks_url), "socks5h://[%s]:%u", host, (unsigned)port);
+    } else {
+        snprintf(http_url, sizeof(http_url), "http://%s:%u", host, (unsigned)port);
+        snprintf(socks_url, sizeof(socks_url), "socks5h://%s:%u", host, (unsigned)port);
+    }
+    setenv("HTTP_PROXY", http_url, 1);
+    setenv("http_proxy", http_url, 1);
+    setenv("HTTPS_PROXY", http_url, 1);
+    setenv("https_proxy", http_url, 1);
+    setenv("ALL_PROXY", socks_url, 1);
+    setenv("all_proxy", socks_url, 1);
+    if (!env_nonempty("NO_PROXY")) setenv("NO_PROXY", "localhost,127.0.0.1,::1", 1);
+    if (!env_nonempty("no_proxy")) setenv("no_proxy", getenv("NO_PROXY"), 1);
+}
+
+// Runtime hook called from Blood on startup (after reading state.json) and whenever Settings changes.
+int32_t bl_set_proxy(int32_t enabled, const uint8_t *host, uint64_t host_len, int32_t port) {
+    if (!enabled) {
+        clear_proxy_env();
+        setenv("ANTIFY_PROXY_OFF", "1", 1);
+        unsetenv("ANTIFY_PROXY_URL");
+        fprintf(stderr, "antify: proxy disabled via settings\n");
+        return 1;
+    }
+    if (port < 1 || port > 65535) return 0;
+    char clean[256];
+    if (!clean_proxy_host(host, host_len, clean, sizeof(clean))) return 0;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%d", port);
+    setenv("ANTIFY_PROXY_OFF", "0", 1);
+    setenv("ANTIFY_PROXY_HOST", clean, 1);
+    setenv("ANTIFY_PROXY_PORT", port_s, 1);
+    unsetenv("ANTIFY_PROXY_URL");
+    set_proxy_urls(clean, (uint16_t)port);
+    fprintf(stderr, "antify: proxy set to http://%s:%d (ALL_PROXY=socks5h://%s:%d)\n",
+            clean, port, clean, port);
+    return 1;
+}
+
+// Non-blocking TCP reachability probe for Settings UI status badge.
+int32_t bl_probe_proxy(const uint8_t *host, uint64_t host_len, int32_t port) {
+    if (port < 1 || port > 65535) return 0;
+    char clean[256];
+    if (!clean_proxy_host(host, host_len, clean, sizeof(clean))) return 0;
+    return tcp_open_host(clean, (uint16_t)port, 300) ? 1 : 0;
 }
 
 static void normalize_socks_env(const char *name) {

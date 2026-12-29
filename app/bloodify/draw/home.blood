@@ -144,6 +144,39 @@ fn draw_settings(mut v: ui.View<Msg>, look: Look, s: State) {
             pill(mut v, "en", "English", "", s.lang is .En, .SetLang(.En))
         }
         v.rect("llang", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
+        // Proxy controls (live toggle + custom host/port + reachability status)
+        let (p_badge, p_bg, p_fg): (str, u32, u32) = match s.proxy_status {
+            1 => (s.tr("Listening", "متصل"), 0x064e3b, 0x6ee7b7)
+            -1 => (s.tr("Unreachable", "در دسترس نیست"), 0x451a03, 0xfcd34d)
+            -2 => (s.tr("Invalid", "نامعتبر"), 0x4c0519, 0xfda4af)
+            2 => (s.tr("Disabled", "غیرفعال"), 0x1e293b, DIM)
+            _ => (s.tr("Not tested", "بررسی‌نشده"), 0x1e293b, DIM)
+        }
+        v.col("proxy", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 14.0), style: v.style(ui.Style { direction: s.dir() }) }) { v =>
+            v.row("top", ui.Box { h: px(46.0), gap: 10.0, align: .Center }) { v =>
+                setting_t(mut v, s, "s", s.tr("Proxy / VPN", "پروکسی / VPN"), s.tr("Applies live to Spotify, covers, Ask AI (agy), and downloads", "اعمال لحظه‌ای برای اسپاتیفای، کاورها، Ask AI و دانلودها"))
+                v.row("st", ui.Box { w: .Hug, h: px(24.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(p_bg)) }) }) { v =>
+                    v.text("b", p_badge, v.style(type_of(12.0, HALF, p_fg)))
+                }
+                pill(mut v, "pon", s.tr("On", "روشن"), "", s.proxy_on, .ProxyToggle(true))
+                pill(mut v, "poff", s.tr("Off", "خاموش"), "", !s.proxy_on, .ProxyToggle(false))
+            }
+            v.row("addr", ui.Box { h: px(40.0), gap: 10.0, align: .Center }) { v =>
+                line(mut v, "hl", s.tr("Host", "آدرس"), px(42.0), type_of(13.5, MEDIUM, DIM))
+                v.row("hwrap", ui.Box { w: px(190.0), h: px(36.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, style: v.style(ui.Style { radius: 8.0, bg: .Some(white(0.08)) }) }) { v =>
+                    v.field("host", "127.0.0.1", s.proxy_host, ui.FieldSpec { h: px(32.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, color: .Some(ink(TEXT)), caret_ink: .Some(ink(TEXT_SOFT)), pad: in_field(4.0, 32.0, 14.0), font: ui.Font.sized(14.0, REGULAR) }) }) { move t => .ProxyHost(t) }
+                    v.on_key(.Enter, ui.Mods {}, .ProxyApply)
+                }
+                line(mut v, "pl", s.tr("Port", "پورت"), px(38.0), type_of(13.5, MEDIUM, DIM))
+                v.row("pwrap", ui.Box { w: px(96.0), h: px(36.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, style: v.style(ui.Style { radius: 8.0, bg: .Some(white(0.08)) }) }) { v =>
+                    v.field("port", "12334", s.proxy_port, ui.FieldSpec { h: px(32.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 0.0, color: .Some(ink(TEXT)), caret_ink: .Some(ink(TEXT_SOFT)), pad: in_field(4.0, 32.0, 14.0), font: ui.Font.sized(14.0, REGULAR) }) }) { move t => .ProxyPort(t) }
+                    v.on_key(.Enter, ui.Mods {}, .ProxyApply)
+                }
+                pill(mut v, "apply", s.tr("Apply & Test", "اعمال و تست"), "", true, .ProxyApply)
+                v.space()
+            }
+        }
+        v.rect("lproxy", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
         v.row("who", ui.Box { h: px(68.0), align: .Center, style: v.style(ui.Style { direction: s.dir() }) }) { v =>
             match s.who {
                 .In { name } => {

@@ -841,3 +841,12 @@ double bl_cpu(void) {
 void bl_give_back(void) { malloc_zone_pressure_relief(NULL, 0); }
 // Everything is saved: the threads that wait for the network need not be waited for.
 void bl_leave(void) { [g_window saveFrameUsingName:@"Bloodify"]; [NSUserDefaults.standardUserDefaults synchronize]; _exit(0); }
+// macOS proxy controls (no-op stubs; Linux manages env vars dynamically).
+int32_t bl_set_proxy(int32_t enabled, const uint8_t *host, uint64_t host_len, int32_t port) {
+    (void)enabled; (void)host; (void)host_len; (void)port;
+    return 1;
+}
+int32_t bl_probe_proxy(const uint8_t *host, uint64_t host_len, int32_t port) {
+    (void)host; (void)host_len; (void)port;
+    return 0;
+}

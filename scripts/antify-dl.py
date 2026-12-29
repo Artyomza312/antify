@@ -51,15 +51,34 @@ def build_env() -> dict:
     if local_bin not in env.get("PATH", "").split(":"):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
 
+    if env.get("ANTIFY_PROXY_OFF", "").strip() == "1":
+        for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"):
+            env.pop(k, None)
+        env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
+        env.setdefault("no_proxy", env["NO_PROXY"])
+        return env
+
     explicit = env.get("ANTIFY_PROXY_URL", "").strip()
-    port = int(env.get("ANTIFY_PROXY_PORT", "12334") or "12334")
+    explicit_host = env.get("ANTIFY_PROXY_HOST", "").strip().strip("[]")
+    explicit_port = env.get("ANTIFY_PROXY_PORT", "").strip()
+    host = explicit_host or "127.0.0.1"
+    port = int(explicit_port) if explicit_port.isdigit() else 12334
     has_proxy = any(env.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"))
     if explicit:
         for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
             env[k] = explicit
-    elif not has_proxy and tcp_open("127.0.0.1", port):
-        http_url = f"http://127.0.0.1:{port}"
-        socks_url = f"socks5h://127.0.0.1:{port}"
+    elif (explicit_host or explicit_port) and 1 <= port <= 65535:
+        url_host = f"[{host}]" if ":" in host else host
+        http_url = f"http://{url_host}:{port}"
+        socks_url = f"socks5h://{url_host}:{port}"
+        for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+            env[k] = http_url
+        for k in ("ALL_PROXY", "all_proxy"):
+            env[k] = socks_url
+    elif not has_proxy and tcp_open(host, port):
+        url_host = f"[{host}]" if ":" in host else host
+        http_url = f"http://{url_host}:{port}"
+        socks_url = f"socks5h://{url_host}:{port}"
         for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
             env[k] = http_url
         for k in ("ALL_PROXY", "all_proxy"):

@@ -57,6 +57,10 @@ pub struct Saved {
     pub lang: str = "en"
     /// Locally liked `file:` track URIs, newest first.
     pub local_liked: Vec<str> = []
+    /// Proxy settings (enabled by default on 127.0.0.1:12334).
+    pub proxy_on: bool = true
+    pub proxy_host: str = "127.0.0.1"
+    pub proxy_port: str = "12334"
 }
 
 /// Where in which song it stands, written every few seconds between two whole `Saved`; gone after a proper goodbye.
@@ -73,7 +77,7 @@ pub fn State.saved(s: State) -> Saved {
         kind: KINDS.find_index({ x => x == s.browse.kind }) ?? 0, whose: match s.browse.whose { .Anyone => 0, .Mine => 1, .Spotify => 2 }, by: ORDERS.find_index({ x => x == s.browse.by }) ?? 0, shape: SHAPES.find_index({ x => x == s.browse.shape }) ?? 0,
         open: [x.clone() for x in s.browse.open.items_view()], side_wide: s.side_wide.to_f64(), side_small: s.side_small, right_wide: s.right_wide.to_f64(),
         look: if s.looks.at < s.looks.all.len() { s.looks.all[s.looks.at].id.clone() } else { s.look_wanted.clone() },
-        folders: s.folders.clone(), guest: s.guest, solo: if s.solo.on { 3 } else if s.solo.done { 2 } else if s.solo.begun { 1 } else { 0 }, keys_for: "${s.keys_for}", told_for: "${s.told_for}", solo_hears: match s.solo.settled { .Yes => 1, .No => 2, _ => 0 }, searches: s.searches.clone(), from: s.queue.from.clone(), from_name: s.queue.from_name.clone(), at_ms: s.play.at_ms, went: [x for x in s.went], lang: if s.lang is .Fa { "fa" } else { "en" }, local_liked: s.local_liked.clone(),
+        folders: s.folders.clone(), guest: s.guest, solo: if s.solo.on { 3 } else if s.solo.done { 2 } else if s.solo.begun { 1 } else { 0 }, keys_for: "${s.keys_for}", told_for: "${s.told_for}", solo_hears: match s.solo.settled { .Yes => 1, .No => 2, _ => 0 }, searches: s.searches.clone(), from: s.queue.from.clone(), from_name: s.queue.from_name.clone(), at_ms: s.play.at_ms, went: [x for x in s.went], lang: if s.lang is .Fa { "fa" } else { "en" }, local_liked: s.local_liked.clone(), proxy_on: s.proxy_on, proxy_host: s.proxy_host.clone(), proxy_port: s.proxy_port.clone(),
     }
     for u in s.sorts.keys_view() { if s.sorts.get_cloned(u) is .Some(o) { x.sorts.push(SortKept { list: u.clone(), by: COLS.find_index({ c => c == o.by }) ?? 0, down: o.down }) } }
     for b in s.eq.bands { x.eq.push(b) }
@@ -125,6 +129,9 @@ pub fn State.restore(mut s: State, x: Saved) {
     s.local_liked = x.local_liked.clone()
     s.apply_local_liked()
     s.lang = if x.lang == "fa" { .Fa } else { .En }
+    s.proxy_on = x.proxy_on
+    s.proxy_host = if x.proxy_host.trim().is_empty() { "127.0.0.1" } else { x.proxy_host.trim() }
+    s.proxy_port = if x.proxy_port.trim().is_empty() { "12334" } else { x.proxy_port.trim() }
     s.guest = x.guest
     s.solo = SoloView { begun: x.solo > 0, done: x.solo > 1, on: x.solo == 3, settled: if x.solo_hears == 1 { .Yes } else if x.solo_hears == 2 { .No } else { .Unknown } }
     s.keys_for = std.num.parse_u64(x.keys_for) ?? 0

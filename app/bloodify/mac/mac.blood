@@ -57,6 +57,8 @@ pub extern service MacWindow {
     fn resources(mut out: [u8]) -> u64 = "bl_resources"
     fn memory() -> f64 = "bl_memory"
     fn cpu() -> f64 = "bl_cpu"
+    fn set_proxy(on: i32, host: [u8], port: i32) -> i32 = "bl_set_proxy"
+    fn probe_proxy(host: [u8], port: i32) -> i32 = "bl_probe_proxy"
     fn leave() = "bl_leave"
 }
 

@@ -13,7 +13,9 @@
 
 ---
 
-## One-Command Install (Linux)
+## One-Command Install (Linux — Prebuilt Binary)
+
+No compiler required! Installs the latest prebuilt release binary, desktop entry, and icon:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Artyomza312/antify/main/install.sh | bash
@@ -25,15 +27,22 @@ Then just launch:
 antify
 ```
 
-Or if you prefer cloning first:
+### AppImage
+
+Download **`Antify-x86_64.AppImage`** from [GitHub Releases](https://github.com/Artyomza312/antify/releases/latest), make it executable, and run it:
 
 ```bash
-git clone https://github.com/Artyomza312/antify.git
-cd antify
-./install.sh
+chmod +x Antify-x86_64.AppImage
+./Antify-x86_64.AppImage
 ```
 
-> The installer checks dependencies, builds `out/antify-linux/antify`, links `~/.local/bin/antify`, and installs the desktop entry & icon (`antify.desktop` / `antify.png`).
+### Build From Source
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Artyomza312/antify/main/install.sh | bash -s -- --from-source
+```
+
+Or clone and run `./install.sh --from-source`.
 
 ### Prerequisites
 
@@ -85,9 +94,10 @@ Local playback works out of the box without any AI tools. To unlock the built-in
 - **Ultra-Lightweight Play & Skip Tracking:**
   - Stores `plays`, `skips`, and `last_played_epoch` in a tiny, human/agent-readable TSV (`agent-workspace/taste/plays.tsv`, ~65–95 bytes per track — ~80 KB for 1,000 songs).
   - Counts real listening time (anti-scrub) and feeds straight back into `agy` when curating future playlists (favorites as anchors, fresh 0-play rotation, avoiding high-skip tracks).
-- **Auto-Proxy Built In:**
-  - Automatically detects a local HTTP/SOCKS5 proxy on `127.0.0.1:12334` (e.g. Hiddify) and configures `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` (`socks5h://` for remote DNS) across the player, `agy`, `yt-dlp`, and `curl`.
-  - Override anytime with `ANTIFY_PROXY_URL` or `ANTIFY_PROXY_PORT` (credentials are always redacted in logs).
+- **Built-in Proxy / VPN Controls (In-App + Auto-Detect):**
+  - Toggle proxy **On / Off** and change **Host** & **Port** (default `127.0.0.1:12334`) directly inside **Settings → Proxy / VPN** with live TCP reachability status (**Listening / Unreachable / Disabled / Invalid**).
+  - Applies immediately across `librespot`/Spotify, cover fetches, Ask AI (`agy`), `scripts/antify-dl.py`, `yt-dlp`, and `curl` (`ALL_PROXY=socks5h://` for remote DNS; credentials are never logged).
+  - Also supports `ANTIFY_PROXY_URL` / `ANTIFY_PROXY_PORT` env overrides.
 - **English Default + Full Persian Support:**
   - English is the default UI language, with an optional `English / فارسی` toggle in Settings.
   - Ships OFL **Arad** font + a self-contained UAX #9 HarfBuzz BiDi run-splitting interposer (`app/bloodify/linux/bidi_hb.c`) so mixed Persian + English text renders naturally.
@@ -156,7 +166,8 @@ grep -E "^(Rss|Pss|Private_Dirty):" /proc/$(pgrep -x antify)/smaps_rollup
 - [x] Exact OGG granule binary-search seeking
 - [x] Lightweight play/skip count tracking integrated with AI curation
 - [x] One-command Linux installer (`install.sh`)
-- [ ] Prebuilt Linux release binaries / AppImage (no Blood compiler required)
+- [x] Prebuilt Linux release tarball & AppImage (`scripts/build-appimage.sh`)
+- [x] In-app Proxy / VPN toggle, custom host/port & live reachability test
 - [ ] Create & edit custom local playlists directly in the UI
 - [ ] Multi-line RTL paragraph wrapping polish in `pkg/ui`
 - [ ] Keyboard shortcut & drag-to-reorder polish for local queues

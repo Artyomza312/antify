@@ -189,6 +189,10 @@ pub enum Msg {
     ChatNew
     ChatScanLibrary
     SetLang(Lang)
+    ProxyToggle(bool)
+    ProxyHost(str)
+    ProxyPort(str)
+    ProxyApply
 }
 
 /// What a menu does with the things it was opened on.
@@ -495,6 +499,13 @@ pub struct State {
     pub chat_asks: Vec<ToChat> = []
     /// UI language (English by default; switchable in Settings, Arad font supports Persian typing everywhere).
     pub lang: Lang = .En
+    /// In-app proxy settings (persisted in `state.json`; applied live to librespot, covers, agy, yt-dlp, curl).
+    pub proxy_on: bool = true
+    pub proxy_host: str = "127.0.0.1"
+    pub proxy_port: str = "12334"
+    /// 0 = unchecked, 1 = reachable, -1 = unreachable, -2 = invalid, 2 = disabled.
+    pub proxy_status: i32 = 0
+    pub proxy_dirty: bool = false
     pub undos: Vec<Done> = []
     pub redos: Vec<Done> = []
     pub folders: Vec<str> = []

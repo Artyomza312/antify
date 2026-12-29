@@ -473,8 +473,9 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.chat.live_text = "Starting agy…"
             s.chat.started_ms = s.today_ms
             s.chat.poll_due = false
+            let pport = std.num.parse_u64(s.proxy_port.trim()) ?? 0
             s.chat.turns.push(ChatTurn { from_user: true, text: prompt.clone() })
-            s.chat_asks.push(.Ask { prompt, new_session, live_file: s.chat.live_file.clone() })
+            s.chat_asks.push(.Ask { prompt, new_session, live_file: s.chat.live_file.clone(), proxy_on: s.proxy_on, proxy_host: s.proxy_host.clone(), proxy_port: pport })
         }
         .ChatPoll => {
             if s.chat.busy && !s.chat.live_file.is_empty() {
@@ -504,6 +505,37 @@ priv fn State.happen(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.lang = lang
             s.stirs += 1
             s.say(if lang is .Fa { "زبان روی فارسی تنظیم شد" } else { "Language set to English" }, .Plain, mut cmds)
+        }
+        .ProxyToggle(on) => {
+            s.proxy_on = on
+            s.proxy_dirty = true
+            s.stirs += 1
+            let pport = std.num.parse_u64(s.proxy_port.trim()) ?? 0
+            if s.chat.checked { s.chat_asks.push(.Check { proxy_on: s.proxy_on, proxy_host: s.proxy_host.clone(), proxy_port: pport }) }
+            s.say(if on { s.tr("Proxy enabled (${s.proxy_host}:${s.proxy_port})", "پروکسی فعال شد (${s.proxy_host}:${s.proxy_port})") } else { s.tr("Proxy disabled", "پروکسی غیرفعال شد") }, .Plain, mut cmds)
+        }
+        .ProxyHost(h) => {
+            s.proxy_host = h
+            s.proxy_status = 0
+        }
+        .ProxyPort(p) => {
+            s.proxy_port = p
+            s.proxy_status = 0
+        }
+        .ProxyApply => {
+            let host = if s.proxy_host.trim().is_empty() { "127.0.0.1" } else { s.proxy_host.trim() }
+            let port = std.num.parse_u64(s.proxy_port.trim()) ?? 0
+            if s.proxy_on && (port < 1 || port > 65535) {
+                s.proxy_status = -2
+                s.say(s.tr("Invalid proxy port (use 1–65535)", "پورت پروکسی نامعتبر است (۱ تا ۶۵۵۳۵)"), .Grave, mut cmds)
+                return
+            }
+            s.proxy_host = host
+            s.proxy_port = if port > 0 { "$port" } else { s.proxy_port.trim() }
+            s.proxy_dirty = true
+            s.stirs += 1
+            if s.chat.checked { s.chat_asks.push(.Check { proxy_on: s.proxy_on, proxy_host: s.proxy_host.clone(), proxy_port: port }) }
+            s.say(if s.proxy_on { s.tr("Applied proxy ${s.proxy_host}:${s.proxy_port}", "پروکسی اعمال شد: ${s.proxy_host}:${s.proxy_port}") } else { s.tr("Proxy disabled", "پروکسی غیرفعال شد") }, .Plain, mut cmds)
         }
     }
 }
@@ -544,8 +576,14 @@ priv fn State.show(mut s: State, move p: Place) {
     s.matches = []
     s.order = []
     s.no_list = ""
-    if p is .Settings { s.asks.push(.Kept { clear: false }) }
-    if p is .Chat && !s.chat.checked { s.chat_asks.push(.Check) }
+    if p is .Settings {
+        s.asks.push(.Kept { clear: false })
+        if s.proxy_status == 0 { s.proxy_dirty = true }
+    }
+    if p is .Chat && !s.chat.checked {
+        let pport = std.num.parse_u64(s.proxy_port.trim()) ?? 0
+        s.chat_asks.push(.Check { proxy_on: s.proxy_on, proxy_host: s.proxy_host.clone(), proxy_port: pport })
+    }
     // The folders are looked through again each time their page is opened.
     if p is .List(u) { if u.is_empty() { return } else if u.starts_with(LIKED_BY) || u.starts_with(LOCAL_LIST) {} else if u == LOCAL { s.asks.push(.Folders(s.folders.clone())) } else { s.asks.push(.List(u.clone())) } }
     if p is .Shelf { of, name } {

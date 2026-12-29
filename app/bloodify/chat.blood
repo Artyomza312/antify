@@ -27,9 +27,21 @@ pub struct ChatState {
 }
 
 pub enum ToChat {
-    Check
-    Ask { prompt: str, new_session: bool, live_file: str }
+    Check { proxy_on: bool, proxy_host: str, proxy_port: u64 }
+    Ask { prompt: str, new_session: bool, live_file: str, proxy_on: bool, proxy_host: str, proxy_port: u64 }
     Quit
+}
+
+priv fn push_proxy_args(mut args: Vec<str>, proxy_on: bool, proxy_host: str, proxy_port: u64) {
+    if !proxy_on {
+        args.push("--no-proxy")
+    } else if proxy_port >= 1 && proxy_port <= 65535 {
+        let host = if proxy_host.trim().is_empty() { "127.0.0.1" } else { proxy_host.trim() }
+        args.push("--proxy-host")
+        args.push(host)
+        args.push("--proxy-port")
+        args.push("$proxy_port")
+    }
 }
 
 pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -66,6 +78,8 @@ pub fn resolve_bridge() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process 
         if (try std.path.parent(exe)).ok() is .Some(dir) {
             let beside = clean_path("$dir/scripts/antify-ask.sh")
             if fs_exists(beside) { return beside }
+            let share = clean_path("$dir/../share/antify/scripts/antify-ask.sh")
+            if fs_exists(share) { return share }
             let up = clean_path("$dir/../../scripts/antify-ask.sh")
             if fs_exists(up) { return up }
         }
@@ -85,6 +99,11 @@ pub fn resolve_library_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pro
         if (try std.path.parent(exe)).ok() is .Some(dir) {
             let up_lib = clean_path("$dir/../../agent-workspace/library")
             if fs_exists(up_lib) { return up_lib }
+            let share_ws = clean_path("$dir/../share/antify/agent-workspace/library")
+            if fs_exists(share_ws) {
+                let home = std.sys.Env.var("HOME") ?? "/tmp"
+                return "$home/Music/antify"
+            }
         }
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
@@ -120,7 +139,7 @@ pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, n
         let m = (try inbox.recv()).ok() ?? return
         match m {
             .Quit => return
-            .Check => {
+            .Check { proxy_on, proxy_host, proxy_port } => {
                 if !fs_exists(bridge) {
                     let _ = news.try_send(.ChatChecked {
                         ok: false,
@@ -132,7 +151,10 @@ pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, n
                     continue
                 }
                 let cmd = std.sys.command("bash")
-                cmd.args = [bridge.clone(), "--check"]
+                let cargs: Vec<str> = [bridge.clone()]
+                push_proxy_args(mut cargs, proxy_on, proxy_host, proxy_port)
+                cargs.push("--check")
+                cmd.args = cargs
                 cmd.stdout = .Capture
                 cmd.stderr = .Capture
                 cmd.timeout_ns = 15_000_000_000
@@ -153,7 +175,7 @@ pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, n
                 }
                 wake()
             }
-            .Ask { prompt, new_session, live_file } => {
+            .Ask { prompt, new_session, live_file, proxy_on, proxy_host, proxy_port } => {
                 if !fs_exists(bridge) {
                     let _ = news.try_send(.ChatReply {
                         ok: false,
@@ -168,6 +190,7 @@ pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, n
                 }
                 let cmd = std.sys.command("bash")
                 let args: Vec<str> = [bridge.clone()]
+                push_proxy_args(mut args, proxy_on, proxy_host, proxy_port)
                 if new_session { args.push("--new") }
                 if !live_file.is_empty() {
                     args.push("--live")

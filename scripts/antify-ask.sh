@@ -8,6 +8,9 @@
 # Options:
 #   --new, --new-session   Start a fresh agy conversation (do not pass --continue / --conversation).
 #   --live <path>          Stream live NDJSON progress (tool steps + partial reply) to <path>.
+#   --no-proxy             Explicitly disable proxy (unsets HTTP/HTTPS/ALL_PROXY and sets ANTIFY_PROXY_OFF=1).
+#   --proxy-host <host>    Explicit proxy host (default: 127.0.0.1).
+#   --proxy-port <port>    Explicit proxy port (1-65535; overrides auto-detection).
 #   --check                Verify agy binary and workspace setup without spending quota.
 #   --dry-run              Print the exact agy command that would run and exit 0.
 #   -h, --help             Show this help message.
@@ -60,6 +63,8 @@ elif [ -d "$REPO_ROOT/agent-workspace" ]; then
 elif [ -d "$REPO_ROOT/../../agent-workspace" ]; then
   # Handles running out/antify-linux/scripts/antify-ask.sh from outside the repo root.
   WORKSPACE="$(cd "$REPO_ROOT/../../agent-workspace" && pwd)"
+elif [ -d "$HOME/.local/share/antify/agent-workspace" ]; then
+  WORKSPACE="$HOME/.local/share/antify/agent-workspace"
 else
   WORKSPACE="$REPO_ROOT/agent-workspace"
 fi
@@ -67,6 +72,9 @@ LIBRARY_DIR="${ANTIFY_LIBRARY_DIR:-$WORKSPACE/library}"
 AGY_BIN="${ANTIFY_AGY_BIN:-agy}"
 NEW_SESSION="${ANTIFY_NEW_SESSION:-0}"
 LIVE_FILE=""
+PROXY_OFF="${ANTIFY_PROXY_OFF:-0}"
+PROXY_HOST="${ANTIFY_PROXY_HOST:-}"
+PROXY_PORT="${ANTIFY_PROXY_PORT:-}"
 DO_CHECK=0
 DRY_RUN=0
 
@@ -97,23 +105,54 @@ except OSError:
 }
 
 configure_proxy() {
-  local explicit="${ANTIFY_PROXY_URL:-}"
-  local port="${ANTIFY_PROXY_PORT:-12334}"
+  if [ "$PROXY_OFF" = "1" ]; then
+    unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy FTP_PROXY ftp_proxy ANTIFY_PROXY_URL
+    export ANTIFY_PROXY_OFF=1
+    [ -z "${NO_PROXY:-}" ] && export NO_PROXY="localhost,127.0.0.1,::1"
+    [ -z "${no_proxy:-}" ] && export no_proxy="$NO_PROXY"
+    return
+  fi
 
-  if [ -n "$explicit" ]; then
+  local explicit="${ANTIFY_PROXY_URL:-}"
+  local host="${PROXY_HOST:-127.0.0.1}"
+  host="${host#[}"; host="${host%]}"
+  local port="${PROXY_PORT:-12334}"
+  local url_host="$host"
+  case "$host" in
+    *:*) url_host="[$host]" ;;
+  esac
+
+  if [ -n "$PROXY_PORT" ] || [ -n "$PROXY_HOST" ]; then
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+      echo "antify-ask: error: invalid proxy port '$port' (expected 1-65535)" >&2
+      exit 2
+    fi
+    export ANTIFY_PROXY_OFF=0
+    export ANTIFY_PROXY_HOST="$host"
+    export ANTIFY_PROXY_PORT="$port"
+    unset ANTIFY_PROXY_URL
+    export HTTP_PROXY="http://$url_host:$port"
+    export http_proxy="http://$url_host:$port"
+    export HTTPS_PROXY="http://$url_host:$port"
+    export https_proxy="http://$url_host:$port"
+    export ALL_PROXY="socks5h://$url_host:$port"
+    export all_proxy="socks5h://$url_host:$port"
+    [ -z "${NO_PROXY:-}" ] && export NO_PROXY="localhost,127.0.0.1,::1"
+    [ -z "${no_proxy:-}" ] && export no_proxy="$NO_PROXY"
+  elif [ -n "$explicit" ]; then
     export HTTP_PROXY="$explicit" http_proxy="$explicit"
     export HTTPS_PROXY="$explicit" https_proxy="$explicit"
     export ALL_PROXY="$explicit" all_proxy="$explicit"
     [ -z "${NO_PROXY:-}" ] && export NO_PROXY="localhost,127.0.0.1,::1"
     [ -z "${no_proxy:-}" ] && export no_proxy="$NO_PROXY"
   elif [ -z "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
-    if tcp_open 127.0.0.1 "$port"; then
-      export HTTP_PROXY="http://127.0.0.1:$port"
-      export http_proxy="http://127.0.0.1:$port"
-      export HTTPS_PROXY="http://127.0.0.1:$port"
-      export https_proxy="http://127.0.0.1:$port"
-      export ALL_PROXY="socks5h://127.0.0.1:$port"
-      export all_proxy="socks5h://127.0.0.1:$port"
+    if tcp_open "$host" "$port"; then
+      export HTTP_PROXY="http://$url_host:$port"
+      export http_proxy="http://$url_host:$port"
+      export HTTPS_PROXY="http://$url_host:$port"
+      export https_proxy="http://$url_host:$port"
+      export ALL_PROXY="socks5h://$url_host:$port"
+      export all_proxy="socks5h://$url_host:$port"
       [ -z "${NO_PROXY:-}" ] && export NO_PROXY="localhost,127.0.0.1,::1"
       [ -z "${no_proxy:-}" ] && export no_proxy="$NO_PROXY"
     fi
@@ -128,10 +167,8 @@ configure_proxy() {
   esac
 }
 
-configure_proxy
-
 usage() {
-  sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 PROMPT_PARTS=()
@@ -143,6 +180,18 @@ while [ $# -gt 0 ]; do
       ;;
     --live)
       LIVE_FILE="${2:-}"
+      shift 2
+      ;;
+    --no-proxy)
+      PROXY_OFF=1
+      shift
+      ;;
+    --proxy-host)
+      PROXY_HOST="${2:-}"
+      shift 2
+      ;;
+    --proxy-port)
+      PROXY_PORT="${2:-}"
       shift 2
       ;;
     --check)
@@ -175,6 +224,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+configure_proxy
+
 if ! command -v "$AGY_BIN" >/dev/null 2>&1; then
   echo "antify-ask: error: '$AGY_BIN' CLI not found on PATH." >&2
   echo "Install Antigravity CLI (agy) and sign in with 'agy login' before using Ask AI." >&2
@@ -192,7 +243,11 @@ if [ "$DO_CHECK" -eq 1 ]; then
   echo "  agy:       $(command -v "$AGY_BIN") (${ver:-unknown})"
   echo "  workspace: $WORKSPACE"
   echo "  library:   $LIBRARY_DIR"
-  echo "  proxy:     https=$(redact_proxy "${HTTPS_PROXY:-${https_proxy:-}}") all=$(redact_proxy "${ALL_PROXY:-${all_proxy:-}}")"
+  if [ "$PROXY_OFF" = "1" ]; then
+    echo "  proxy:     off"
+  else
+    echo "  proxy:     https=$(redact_proxy "${HTTPS_PROXY:-${https_proxy:-}}") all=$(redact_proxy "${ALL_PROXY:-${all_proxy:-}}")"
+  fi
   echo "  session:   $([ -f "$WORKSPACE/.antify-session/active" ] && echo active || echo none)"
   exit 0
 fi

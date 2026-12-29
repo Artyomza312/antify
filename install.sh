@@ -1,27 +1,46 @@
 #!/usr/bin/env bash
 # install.sh — One-command Linux installer for antify.
 #
+# By default, downloads the latest prebuilt binary release from GitHub (no Blood compiler needed!).
+# Falls back cleanly to building from source if no matching release is found or --from-source is passed.
+#
 # Usage (remote):
 #   curl -fsSL https://raw.githubusercontent.com/Artyomza312/antify/main/install.sh | bash
 #
-# Usage (from a cloned repo):
-#   ./install.sh
+# Usage (force source build):
+#   curl -fsSL https://raw.githubusercontent.com/Artyomza312/antify/main/install.sh | bash -s -- --from-source
 #
 # Optional environment variables:
-#   ANTIFY_HOME      Where to clone/update the repo (default: ~/.local/share/antify-src)
-#   ANTIFY_REPO_URL  Git repository URL (default: https://github.com/Artyomza312/antify.git)
-#   ANTIFY_BRANCH    Branch to install (default: main)
-#   ANTIFY_BIN_DIR   Where to link the `antify` command (default: ~/.local/bin)
-#   ANTIFY_SKIP_PULL Set to 1 to skip `git pull` when updating an existing checkout
+#   ANTIFY_PREFIX    Install prefix for prebuilt binary (default: ~/.local)
+#   ANTIFY_HOME      Where to clone/update source for --from-source (default: ~/.local/share/antify-src)
+#   ANTIFY_REPO      GitHub owner/repo (default: Artyomza312/antify)
+#   ANTIFY_BRANCH    Branch for source build (default: main)
+#   ANTIFY_BIN_DIR   Where to place the `antify` symlink (default: $ANTIFY_PREFIX/bin)
+#   ANTIFY_FROM_SOURCE=1  Same as --from-source
 
 set -euo pipefail
 
-REPO_URL="${ANTIFY_REPO_URL:-https://github.com/Artyomza312/antify.git}"
+REPO="${ANTIFY_REPO:-Artyomza312/antify}"
+REPO_URL="https://github.com/${REPO}.git"
 BRANCH="${ANTIFY_BRANCH:-main}"
-INSTALL_DIR="${ANTIFY_HOME:-$HOME/.local/share/antify-src}"
-BIN_DIR="${ANTIFY_BIN_DIR:-$HOME/.local/bin}"
+PREFIX="${ANTIFY_PREFIX:-$HOME/.local}"
+BIN_DIR="${ANTIFY_BIN_DIR:-$PREFIX/bin}"
+DEST_DIR="$PREFIX/share/antify"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
+INSTALL_DIR="${ANTIFY_HOME:-$HOME/.local/share/antify-src}"
+ARCH="$(uname -m)"
+FROM_SOURCE="${ANTIFY_FROM_SOURCE:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --from-source) FROM_SOURCE=1 ;;
+    -h|--help)
+      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+  esac
+done
 
 info() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -31,10 +50,91 @@ if [ "$(uname -s)" != "Linux" ]; then
   die "antify's one-command installer currently targets Linux only."
 fi
 
-# Ensure common user tool dirs are visible on PATH for this run.
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 
-# Detect if we're running directly inside an existing antify checkout.
+check_optional_tools() {
+  local opt_missing=()
+  for cmd in agy yt-dlp ffmpeg; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      opt_missing+=("$cmd")
+    fi
+  done
+  if [ "${#opt_missing[@]}" -gt 0 ]; then
+    echo
+    warn "optional Ask AI / download tool(s) not found: ${opt_missing[*]}"
+    echo "  Local playback works without them."
+    echo "  For Ask AI music discovery & downloads, install yt-dlp + ffmpeg + Antigravity CLI (agy) and run: agy login"
+  fi
+}
+
+check_path_hint() {
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+      echo
+      warn "$BIN_DIR is not on your PATH yet. Add this to your shell config:"
+      echo "    export PATH=\"$BIN_DIR:\$PATH\""
+      ;;
+  esac
+}
+
+install_prebuilt() {
+  command -v curl >/dev/null 2>&1 || return 1
+  command -v tar >/dev/null 2>&1 || return 1
+
+  local asset="antify-linux-${ARCH}.tar.gz"
+  local url="https://github.com/${REPO}/releases/latest/download/${asset}"
+  local tmp
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" RETURN
+
+  info "Trying prebuilt release binary: $asset"
+  if ! curl -fL --retry 2 --connect-timeout 10 -o "$tmp/$asset" "$url" 2>/dev/null; then
+    warn "No prebuilt release found at $url — falling back to building from source."
+    return 1
+  fi
+
+  info "Extracting $asset..."
+  tar -xzf "$tmp/$asset" -C "$tmp"
+  if [ ! -x "$tmp/antify/install-bin.sh" ]; then
+    warn "Prebuilt archive is missing install-bin.sh — falling back to source build."
+    return 1
+  fi
+
+  ANTIFY_PREFIX="$PREFIX" bash "$tmp/antify/install-bin.sh"
+  if [ "$BIN_DIR" != "$PREFIX/bin" ]; then
+    mkdir -p "$BIN_DIR"
+    if [ -d "$DEST_DIR/lib" ]; then
+      cat > "$BIN_DIR/antify" <<WRAP
+#!/bin/sh
+export LD_LIBRARY_PATH="$DEST_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$DEST_DIR/antify" "\$@"
+WRAP
+      chmod +x "$BIN_DIR/antify"
+    else
+      ln -sf "$DEST_DIR/antify" "$BIN_DIR/antify"
+    fi
+  fi
+
+  echo
+  info "antify installed from prebuilt release!"
+  echo "  Run:      antify"
+  echo "  Binary:   $BIN_DIR/antify -> $DEST_DIR/antify"
+  check_path_hint
+  check_optional_tools
+  echo
+  echo "  Proxy tip: open Settings -> Proxy / VPN inside antify to toggle it on/off or change the port (default 127.0.0.1:12334)."
+  return 0
+}
+
+if [ "$FROM_SOURCE" != "1" ]; then
+  if install_prebuilt; then
+    exit 0
+  fi
+fi
+
+# --- Source build fallback ---
 SCRIPT_SRC="${BASH_SOURCE[0]:-}"
 if [ -n "$SCRIPT_SRC" ] && [ -f "$SCRIPT_SRC" ]; then
   LOCAL_ROOT="$(cd "$(dirname "$SCRIPT_SRC")" && pwd)"
@@ -68,7 +168,6 @@ for cmd in git clang pkg-config python3; do
     missing_req+=("$cmd")
   fi
 done
-
 if [ "${#missing_req[@]}" -gt 0 ]; then
   warn "missing required build tool(s): ${missing_req[*]}"
   print_dep_hints
@@ -90,14 +189,14 @@ fi
 if ! command -v blood >/dev/null 2>&1; then
   cat >&2 <<'EOF'
 error: the Blood compiler ('blood') was not found on PATH or in ~/.blood/bin.
-Install Blood (0.0.23+) first, make sure ~/.blood/bin/blood is executable, and re-run this installer.
+Install Blood (0.0.23+) first, or download a prebuilt binary / AppImage from GitHub Releases.
 EOF
   exit 1
 fi
 
 info "Using Blood: $(command -v blood) ($(blood --version 2>/dev/null || echo 'version unknown'))"
 
-if [ "$FROM_LOCAL" -eq 1 ]; then
+if [ "${FROM_LOCAL:-0}" -eq 1 ]; then
   info "Installing from local checkout: $INSTALL_DIR"
 elif [ -d "$INSTALL_DIR/.git" ]; then
   info "Updating existing checkout: $INSTALL_DIR"
@@ -128,7 +227,6 @@ mkdir -p "$BIN_DIR"
 ln -sf "$BUILT_BIN" "$BIN_DIR/antify"
 
 if [ -f "$INSTALL_DIR/out/antify-linux/antify.desktop" ]; then
-  info "Installing desktop entry to $APPS_DIR/antify.desktop"
   mkdir -p "$APPS_DIR"
   cp "$INSTALL_DIR/out/antify-linux/antify.desktop" "$APPS_DIR/antify.desktop"
   if command -v update-desktop-database >/dev/null 2>&1; then
@@ -142,33 +240,11 @@ if [ -f "$INSTALL_DIR/out/antify-linux/antify.png" ]; then
 fi
 
 echo
-info "antify installed successfully!"
+info "antify built and installed successfully!"
 echo "  Run:      antify"
 echo "  Binary:   $BIN_DIR/antify -> $BUILT_BIN"
 echo "  Source:   $INSTALL_DIR"
-
-case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
-  *)
-    warn "$BIN_DIR is not on your PATH yet. Add this to your shell config:"
-    echo "    export PATH=\"$BIN_DIR:\$PATH\""
-    ;;
-esac
-
-# Check optional Ask AI / download tools (non-fatal).
-opt_missing=()
-for cmd in agy yt-dlp ffmpeg; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    opt_missing+=("$cmd")
-  fi
-done
-if [ "${#opt_missing[@]}" -gt 0 ]; then
-  echo
-  warn "optional Ask AI / download tool(s) not found: ${opt_missing[*]}"
-  echo "  Local playback works without them."
-  echo "  For Ask AI music discovery & downloads, install yt-dlp + ffmpeg + Antigravity CLI (agy) and run: agy login"
-fi
-
+check_path_hint
+check_optional_tools
 echo
-echo "  Proxy tip: if you use a local VPN proxy (e.g. Hiddify on 127.0.0.1:12334),"
-echo "  antify detects it automatically. Override anytime with ANTIFY_PROXY_URL=..."
+echo "  Proxy tip: open Settings -> Proxy / VPN inside antify to toggle it on/off or change the port (default 127.0.0.1:12334)."
