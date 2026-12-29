@@ -1,0 +1,297 @@
+/// Checks `vorbis` on real files. No sound: it writes samples to a file, or only counts.
+namespace vorbis_check
+
+@overflow(wrap)
+priv fn roll(mut s: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    (s >> 33) ^ (s >> 13)
+}
+
+/// The size of pieces that means "another size each time".
+priv const ANY: u64 = std.u64.MAX
+
+/// Decodes `data` in pieces of so many bytes; 0 is all at once.
+priv fn run(data: [u8], piece: u64, mut out: Vec<f32>, mut notes: Vec<str>) -> u64 {
+    let d = vorbis.Decoder.new()
+    let seed: u64 = 7
+    let at: u64 = 0
+    let total: u64 = 0
+    loop {
+        let step = d.next(mut out) catch {
+            e => {
+                notes.push("error ${e}")
+                continue
+            },
+        }
+        match step {
+            .NeedMore => {
+                if at == data.len() {
+                    d.finish()
+                    continue
+                }
+                let n = if piece == 0 { data.len() } else if piece == ANY { 1 + roll(mut seed) % 5000 } else { piece }
+                let to = std.num.min(at + n, data.len())
+                d.feed(data[at..to])
+                at = to
+            },
+            .Started => {
+                let .Some(i) = d.info() else { break }
+                notes.push("stream rate ${i.rate} ch ${i.channels} bitrate ${i.bitrate} tags ${d.comments().len()} at frame ${total}")
+            },
+            .Frames(n) => { total += n },
+            .End => break,
+        }
+    }
+    notes.push("frames $total skipped ${d.skipped()}")
+    total
+}
+
+priv const USAGE: str = """
+    vorbis_check dec SONG.ogg OUT.f32 [PIECE]   decode to raw f32; fed whole, PIECE bytes at a time, or `any` sizes
+    vorbis_check bench SONG.ogg ROUNDS          the best time of ROUNDS
+    vorbis_check seek SONG.ogg JUMPS FRAMES     jump to random bytes; compare FRAMES after each with the whole song
+    vorbis_check fuzz SONG.ogg FROM COUNT       damage it in COUNT ways, starting with seed FROM
+
+    """
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let a = std.os.args()
+    if a.len() < 3 {
+        std.sys.Stdio.write_out(USAGE)?
+        return
+    }
+    let data = std.sys.Fs.read(a[1])?
+    let more: u64 = 0
+    if a.len() > 3 { more = if a[3] == "any" { ANY } else { std.num.parse_u64(a[3])? } }
+    let notes: Vec<str> = []
+    if a[0] == "dec" {
+        let out: Vec<f32> = []
+        run(data, more, mut out, mut notes)
+        let bytes = std.bytes.Bytes.with_capacity(out.len() * 4)
+        for x in out { bytes.push_u32_le(x.to_bits()) }
+        std.sys.Fs.write(a[2], bytes.into_vec())?
+    } else {
+        let count = std.num.parse_u64(a[2])?
+        notes.push(if a[0] == "bench" {
+            bench(data, count)
+        } else if a[0] == "seek" {
+            seek(data, count, more)
+        } else if a[0] == "fuzz" {
+            fuzz(data, count, more)
+        } else {
+            USAGE.clone()
+        })
+    }
+    for n in notes { std.sys.Stdio.write_out("$n\n")? }
+}
+
+priv fn bench(data: [u8], rounds: u64) -> str {
+    let out: Vec<f32> = []
+    let best: u64 = std.u64.MAX
+    let seconds: f64 = 0.0
+    for _ in 0..rounds {
+        out.clear()
+        let notes: Vec<str> = []
+        let t = std.perf.now_ns()
+        let frames = run(data, 65536, mut out, mut notes)
+        best = std.num.min(best, std.perf.now_ns() - t)
+        seconds = frames.to_f64() / rate_of(data).to_f64()
+    }
+    "$seconds s of music in ${best / 1000} us: ${(seconds * 1e9 / best.to_f64()).round()} times real time"
+}
+
+/// A song that fails has ended, as far as jumping and timing go.
+priv fn stopped(_: vorbis.Error) -> vorbis.Step { .End }
+
+priv fn rate_of(data: [u8]) -> u32 {
+    let d = vorbis.Decoder.new()
+    let out: Vec<f32> = []
+    d.feed(data)
+    let _ = d.next(mut out) catch { e => stopped(e) }
+    match d.info() {
+        .Some(i) => i.rate,
+        .None => 44100,
+    }
+}
+
+/// Jumps to random bytes and compares all that follows (up to `most` frames) with playing from the start.
+priv fn seek(data: [u8], trials: u64, most: u64) -> str {
+    let whole: Vec<f32> = []
+    let notes: Vec<str> = []
+    let total = run(data, 0, mut whole, mut notes)
+    let channels = whole.len() / std.num.max(total, 1)
+    let seed: u64 = 99
+    let d = vorbis.Decoder.new()
+    let out: Vec<f32> = []
+    d.feed(data)
+    while (d.next(mut out) catch { e => stopped(e) }) != .Started {}
+    let wrong: u64 = 0
+    let last: u64 = 0
+    let silent: u64 = 0
+    let slowest: u64 = 0
+    let furthest: u64 = 0
+    for t in 0..trials {
+        let at = roll(mut seed) % data.len()
+        let exact = t % 3 == 0
+        d.resync()
+        out.clear()
+        if d.position().is_some() { wrong += 1 }
+        let fed = at
+        let start: Option<u64> = .None
+        let got: u64 = 0
+        let aim: u64 = 0
+        let clock = std.perf.now_ns()
+        loop {
+            let step = d.next(mut out) catch { e => stopped(e) }
+            match step {
+                .NeedMore => {
+                    if fed == data.len() {
+                        d.finish()
+                        continue
+                    }
+                    let to = std.num.min(fed + 1 + roll(mut seed) % 9000, data.len())
+                    d.feed(data[fed..to])
+                    fed = to
+                },
+                .Started => {},
+                .Frames(n) => {
+                    if start.is_none() {
+                        slowest = std.num.max(slowest, std.perf.now_ns() - clock)
+                        furthest = std.num.max(furthest, fed - at)
+                        start = .Some((d.position() ?? 0) - n)
+                        if exact {
+                            aim = (start ?? 0) + n + 777
+                            d.skip_to(aim)
+                            out.clear()
+                            got = 0
+                            start = .Some(aim)
+                            continue
+                        }
+                    }
+                    got += n
+                    if got >= most { break }
+                },
+                .End => break,
+            }
+        }
+        if got == 0 {
+            silent += 1
+            continue
+        }
+        let from = start ?? 0
+        let same = (from + got) * channels <= whole.len()
+        if same {
+            for i in 0..got * channels {
+                if out[i].to_bits() != whole[from * channels + i].to_bits() {
+                    same = false
+                    break
+                }
+            }
+        }
+        if !same {
+            // Landing in the very last page can't tell how much its end is cut.
+            if from + got == total || at + 2 * 65307 >= data.len() { last += 1 } else { wrong += 1 }
+        }
+    }
+    "jumps $trials wrong $wrong off in the last page $last nothing left $silent; first sound at most $furthest bytes on, ${slowest / 1000} us"
+}
+
+/// Breaks the bytes in many ways; all that counts is that it ends.
+priv fn fuzz(data: [u8], from: u64, count: u64) -> str {
+    let frames: u64 = 0
+    let failed: u64 = 0
+    let bad: u64 = 0
+    let slowest: u64 = 0
+    let out: Vec<f32> = []
+    for s in from..from + count {
+        let seed = s * 7919 + 1
+        let b: Vec<u8> = []
+        b.push_bytes(data)
+        let kind = roll(mut seed) % 5
+        let fix = roll(mut seed) % 4 != 0
+        if kind == 0 { b.truncate(roll(mut seed) % (b.len() + 1)) }
+        for _ in 0..1 + roll(mut seed) % (if kind == 1 { 300 } else { 6 }) {
+            if b.len() < 100 { break }
+            let at = if roll(mut seed) % 2 == 0 { roll(mut seed) % std.num.min(b.len(), 6000) } else { roll(mut seed) % b.len() }
+            match roll(mut seed) % 5 {
+                0 => { b[at] = roll(mut seed).to_u8() },
+                1 => { b[at] = b[at] ^ (1u8 << (roll(mut seed) % 8).to_u8()) },
+                2 => {
+                    for i in at..std.num.min(at + roll(mut seed) % 40, b.len()) { b[i] = roll(mut seed).to_u8() }
+                },
+                3 => {
+                    let n = std.num.min(roll(mut seed) % 3000, b.len() - at)
+                    b.copy_within(at, at + n, b.len() - at - n)
+                    b.truncate(b.len() - n)
+                },
+                _ => { b[at] = 255 },
+            }
+        }
+        // Put the checksums right again, so that the damage gets past them.
+        if fix { mend(mut b) }
+        let t = std.perf.now_ns()
+        out.clear()
+        let d = vorbis.Decoder.new()
+        let at: u64 = 0
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            let .Ok(step) = try d.next(mut out) else {
+                failed += 1
+                continue
+            }
+            match step {
+                .NeedMore => {
+                    if at == b.len() {
+                        d.finish()
+                        continue
+                    }
+                    if roll(mut seed) % 50 == 0 {
+                        d.resync()
+                        at = roll(mut seed) % b.len()
+                    }
+                    let to = std.num.min(at + 1 + roll(mut seed) % 20000, b.len())
+                    d.feed(b[at..to])
+                    at = to
+                },
+                .Frames(n) => {
+                    frames += n
+                    for x in out { if !x.is_finite() { bad += 1 } }
+                    out.clear()
+                },
+                .Started => {},
+                .End => break,
+            }
+        }
+        let took = std.perf.now_ns() - t
+        if took > slowest { slowest = took }
+    }
+    "tries $count frames $frames failures $failed not-finite $bad slowest ${slowest / 1000} us"
+}
+
+priv fn mend(mut b: Vec<u8>) {
+    let at: u64 = 0
+    while at + 27 < b.len() {
+        if !(b[at] == 'O' && b[at + 1] == 'g' && b[at + 2] == 'g' && b[at + 3] == 'S') {
+            at += 1
+            continue
+        }
+        let head = 27 + b[at + 26].to_u64()
+        if at + head > b.len() { return }
+        let len = head
+        for i in at + 27..at + head { len += b[i].to_u64() }
+        if at + len > b.len() {
+            at += 1
+            continue
+        }
+        for i in at + 22..at + 26 { b[i] = 0 }
+        let r: u32 = 0
+        for i in at..at + len {
+            r = r ^ (b[i].to_u32() << 24)
+            for _ in 0..8 { r = if (r >> 31) != 0 { (r << 1) ^ 0x04c1_1db7 } else { r << 1 } }
+        }
+        b.put_u32_le(at + 22, r)
+        at += len
+    }
+}

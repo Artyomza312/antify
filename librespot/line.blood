@@ -1,0 +1,225 @@
+/// The line to an access point: TCP, the handshake, then packets under the Shannon cipher.
+namespace librespot
+
+/// The packets we know.
+priv const PING: u8 = 0x04
+priv const REQUEST_KEY: u8 = 0x0c
+priv const KEY: u8 = 0x0d
+priv const KEY_ERROR: u8 = 0x0e
+priv const COUNTRY: u8 = 0x1b
+priv const PONG: u8 = 0x49
+priv const PONG_ACK: u8 = 0x4a
+priv const PRODUCT_INFO: u8 = 0x50
+priv const LOGIN: u8 = 0xab
+priv const WELCOME: u8 = 0xac
+priv const LOGIN_REFUSED: u8 = 0xad
+priv const MERCURY: u8 = 0xb2
+
+/// The whole of a connection's start, the name's lookup aside, may take this long.
+priv const OPEN_NS: u64 = 5_000_000_000
+/// Handshake packets come before the server has proved itself, so their size has a bound.
+priv const HANDSHAKE_MOST: u64 = 65_536
+priv const WAITING_TOKEN: u64 = 1
+
+pub linear struct Line {
+    priv fd: std.os.Fd
+    priv poll: std.sys.Poller
+    /// What came and was not read yet, from `at` on.
+    priv inbox: std.bytes.Bytes
+    priv at: u64
+    priv sender: Shannon
+    priv receiver: Shannon
+    priv sent: u32
+    priv received: u32
+    /// The opened head of the packet whose rest is still to come: command and size.
+    priv head: Option<(u8, u64)>
+}
+
+pub struct Packet { pub command: u8, pub data: Vec<u8> }
+
+priv fn net_error(doing: str, e: std.sys.IoError) -> Error { .Network { doing: doing.clone(), why: e.kind.message() } }
+
+/// Every address of `host`, IPv4 first; the first that answers in its share of the time.
+priv fn dial(host: str, port: u16, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let doing = "connecting to $host:$port"
+    let found: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?
+    } catch {
+        std.Malformed { .. } => fail .Network { doing, why: "its address makes no sense" },
+        std.sys.DnsError.NotFound { .. } => fail .Network { doing, why: "no such host; is this Mac online?" },
+        _ => fail .Network { doing, why: "the name could not be looked up; is this Mac online?" },
+    }
+    let all = [a for a in found if a.is_v4()]
+    for a in found { if a.is_v6() { all.push(a) } }
+    let why = "it has no address"
+    for i in 0..all.len() {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        // The time left is shared between the addresses left.
+        let share = (until - now) / (all.len() - i)
+        try {
+            return std.sys.Net.connect(all[i], .Some(std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }))?
+        } catch { e => { why = e.kind.message() } }
+    }
+    fail .Network { doing, why }
+}
+
+/// Connects and shakes hands. `key` is the RSA modulus the access point must sign with.
+pub fn Line.open(host: str, port: u16, key: str, patience: u64 = OPEN_NS) -> Line needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, Journal } fails { Error } {
+    let until = std.sys.Clock.now() + patience
+    let fd = dial(host, port, until)?
+    Journal.note("connected to $host:$port")
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail net_error("waiting for the network", e)
+    } }
+    let line = Line {
+        fd, poll, inbox: std.bytes.Bytes.new(), at: 0,
+        sender: Shannon.new([]), receiver: Shannon.new([]), sent: 0, received: 0, head: .None,
+    }
+    try {
+        shake(mut line, key, until)?
+    } catch { e => {
+        line.close()
+        fail e
+    } }
+    line
+}
+
+pub fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { fd, poll, .. } = move l
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn shake(mut l: Line, key: str, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Journal } fails { Error } {
+    let doing = "greeting the access point"
+    try {
+        std.sys.Poll.register_fd(mut l.poll, l.fd.borrow(), std.sys.Token { raw: WAITING_TOKEN }, std.sys.Interest.of(.Readable))?
+    } catch { e => fail net_error(doing, e) }
+    let secret = random(95)?
+    let public = dh_public(secret)
+    let hello = hello_message(public, random(16)?)
+    // Everything that passes from here on is part of the keys.
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    heard.push_bytes(b"\x00\x04")
+    heard.push_u32_be((2 + 4 + hello.len()).to_u32())
+    heard.push_bytes(hello)
+    raw_send(l, heard, doing)?
+
+    if !gather(mut l, 4, until, doing)? { fail .Network { doing, why: "it did not answer in time" } }
+    let size = std.bytes.load_u32_be(l.inbox, l.at).to_u64()
+    if size < 4 || size > HANDSHAKE_MOST { fail .Garbled { doing, why: "a first packet of $size bytes" } }
+    if !gather(mut l, size, until, doing)? { fail .Network { doing, why: "it stopped in the middle" } }
+    let answer = owned(l.inbox.view_range(l.at, l.at + size))
+    l.at += size
+    heard.push_bytes(answer)
+    let c = read_challenge(answer.view_of()[4..])?
+    if c.refused is .Some(code) { fail refusal(code) }
+    if c.upgrade { fail .Refused { why: "it wants a newer program" } }
+    if c.public.is_empty() { fail .Garbled { doing, why: "a challenge without a key" } }
+    if !rsa_verifies(key, c.public, c.signature) {
+        fail .Garbled { doing, why: "its signature is not Spotify's; someone may be in between" }
+    }
+    Journal.note("the access point's signature is right")
+    let keys = LineKeys.derive(dh_shared(secret, c.public), heard)
+    let m = answer_message(keys.answer)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_be((4 + m.len()).to_u32())
+    out.push_bytes(m)
+    raw_send(l, out, doing)?
+    l.sender = Shannon.new(keys.send)
+    l.receiver = Shannon.new(keys.receive)
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    try { std.sys.Random.bytes(n)? } catch { e => fail .System { doing: "making random numbers", why: e.message() } }
+}
+
+priv fn raw_send(l: Line, data: [u8], doing: str) needs { std.sys.Net } fails { Error } {
+    try { std.sys.Net.send(l.fd, data)? } catch { e => fail net_error(doing, e) }
+}
+
+/// Reads until `n` bytes wait in the inbox. False when `until` passed first; those that came stay.
+priv fn gather(mut l: Line, n: u64, until: u64, doing: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if l.at == l.inbox.len() {
+        l.inbox.clear()
+        l.at = 0
+    } else if l.at > 65_536 {
+        l.inbox.consume(l.at)
+        l.at = 0
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while l.inbox.len() - l.at < n {
+        let now = std.sys.Clock.now()
+        let left = if until > now { until - now } else { 0 }
+        try {
+            let ready = std.sys.Poll.wait(mut l.poll, mut events, .Some(left))?
+            if ready > 0 {
+                if std.sys.Net.recv_upto(l.fd, mut l.inbox, 65_536)? == 0 {
+                    fail Error.Network { doing: doing.clone(), why: "the other side closed the line" }
+                }
+            } else if left == 0 { return false }
+        } catch {
+            std.sys.IoError { kind, path } => fail net_error(doing, std.sys.IoError { kind, path }),
+            e => fail e,
+        }
+    }
+    true
+}
+
+pub fn Line.send(mut l: Line, command: u8, data: [u8]) needs { std.sys.Net } fails { Error } {
+    if data.len() > 65_535 { fail .Garbled { doing: "sending over the line", why: "a packet that is too long" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 7)
+    out.push_byte(command)
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+    l.sender.nonce(l.sent)
+    l.sent += 1
+    let body = out.slice_mut(0, data.len() + 3)
+    l.sender.seal(mut body)
+    let mac: [u8; 4] = [0; 4]
+    l.sender.finish(mut mac)
+    out.push_bytes(mac)
+    raw_send(l, out, "sending over the line")?
+}
+
+/// The next packet, `.None` when none came whole in `wait_ns`. After an error the line is of no more use.
+pub fn Line.next(mut l: Line, wait_ns: u64) -> Option<Packet> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let doing = "listening to the access point"
+    let until = std.sys.Clock.now() + wait_ns
+    if l.head is .None {
+        if !gather(mut l, 3, until, doing)? { return .None }
+        l.receiver.nonce(l.received)
+        l.received += 1
+        let h: [u8; 3] = [l.inbox.byte(l.at), l.inbox.byte(l.at + 1), l.inbox.byte(l.at + 2)]
+        l.at += 3
+        l.receiver.unseal(mut h)
+        l.head = .Some((h[0], h[1].to_u64() * 256 + h[2].to_u64()))
+    }
+    let .Some(head) = l.head else { return .None }
+    let (command, size) = head
+    if !gather(mut l, size + 4, until, doing)? { return .None }
+    let data = owned(l.inbox.view_range(l.at, l.at + size))
+    l.receiver.unseal(mut data)
+    let mac: [u8; 4] = [0; 4]
+    l.receiver.finish(mut mac)
+    let right = std.bytes.eq(mac, l.inbox.view_range(l.at + size, l.at + size + 4))
+    l.at += size + 4
+    l.head = .None
+    if !right { fail .Garbled { doing, why: "a packet with a wrong seal" } }
+    .Some(Packet { command, data })
+}
+
+/// What came of a sign-in: the credential Spotify gives back is the one to keep. Fails `Refused` with the code's reason.
+priv fn read_sign_in(p: Packet) -> Credential needs { Journal } fails { Error } {
+    if p.command == WELCOME { return read_welcome(p.data)? }
+    if p.command == LOGIN_REFUSED {
+        let code = read_refusal(p.data)?
+        Journal.note("the access point refused the sign-in with code $code")
+        fail refusal(code)
+    }
+    fail .Garbled { doing: "signing in", why: "packet ${p.command} instead of a welcome" }
+}

@@ -1,0 +1,223 @@
+/// Library and edits by the Web API, as Spotify documents it since February 2026.
+namespace librespot
+
+priv fn iso_ms(t: str) -> i64 {
+    if t.is_empty() { return 0 }
+    let x = std.time.parse_rfc3339(t) ?? return 0
+    x.ns / 1_000_000
+}
+
+/// The Web API's "snapshot" is the playlist's revision in base64.
+priv fn revision_of(snapshot: str) -> Vec<u8> {
+    let bare = snapshot.replace("=", "")
+    std.enc.base64_decode_vec(bare, .StandardNoPad) ?? []
+}
+
+priv fn snapshot_of(revision: Vec<u8>) -> str { std.enc.base64_str(revision, .StandardNoPad) }
+
+priv fn read_web_list(v: std.json.Value, me: str) -> Playlist fails { Error } {
+    let p = Playlist { uri: Uri.parse(text_at(v, "uri"))? }
+    p.name = text_at(v, "name")
+    p.about = text_at(v, "description")
+    p.owner = text_at(v, "owner/id")
+    p.covers = pictures_at(v, "images")
+    p.collaborative = flag_at(v, "collaborative")
+    p.revision = revision_of(text_at(v, "snapshot_id"))
+    p.total = number_at(v, "items/total")
+    if p.total == 0 { p.total = number_at(v, "tracks/total") }
+    p.can_rename = p.owner == me
+    p.can_edit = p.owner == me || p.collaborative
+    p
+}
+
+priv fn web_playlist(mut s: Session, uri: Uri, from: u64, count: u64) -> Playlist needs { World } fails { Error } {
+    let head = web(mut s, .Get, "/playlists/${uri.id.text()}", "", DOING_LIST)?
+    let p = read_web_list(head, s.account.user)?
+    p.from = from
+    while p.rows.len() < count && from + p.rows.len() < p.total {
+        let n = std.num.min(count - p.rows.len(), 50)
+        let v = web(mut s, .Get, "/playlists/${uri.id.text()}/items?limit=$n&offset=${from + p.rows.len()}&additional_types=track,episode", "", DOING_LIST)?
+        let got = count_at(v, "items")
+        if got == 0 { break }
+        p.total = number_at(v, "total")
+        for i in 0..got {
+            let u = text_at(v, "items/$i/item/uri")
+            if u.is_empty() { u = text_at(v, "items/$i/track/uri") }
+            p.rows.push(Row { uri: u, added_by: text_at(v, "items/$i/added_by/id"), added_ms: iso_ms(text_at(v, "items/$i/added_at")) })
+        }
+    }
+    p
+}
+
+priv fn web_playlists(mut s: Session) -> Vec<Shelf> needs { World } fails { Error } {
+    let out: Vec<Shelf> = []
+    let me = s.account.user.clone()
+    for v in web_pages(mut s, "/me/playlists", 50, 10_000, DOING_LIBRARY)? {
+        for i in 0..count_at(v, "items") {
+            let .Some(x) = dig(v, "items/$i") else { continue }
+            let p = read_web_list(x, me) ?? continue
+            out.push(Shelf { uri: p.uri, name: p.name.clone(), owner: p.owner.clone(), length: p.total, covers: p.covers.clone(), public: flag_at(x, "public"), collaborative: p.collaborative, can_edit: p.can_edit })
+        }
+    }
+    out
+}
+
+priv fn web_saved(mut s: Session, kind: Kind) -> Vec<Row> needs { World } fails { Error } {
+    let out: Vec<Row> = []
+    if kind is .Artist {
+        let after = ""
+        for _ in 0u64..200 {
+            let v = web(mut s, .Get, "/me/following?type=artist&limit=50${if after.is_empty() { "" } else { "&after=$after" }}", "", DOING_SAVED)?
+            let n = count_at(v, "artists/items")
+            for i in 0..n { out.push(Row { uri: text_at(v, "artists/items/$i/uri") }) }
+            after = text_at(v, "artists/cursors/after")
+            if n == 0 || after.is_empty() { break }
+        }
+        return out
+    }
+    for v in web_pages(mut s, "/me/${kind.word()}s", 50, 20_000, DOING_SAVED)? {
+        for i in 0..count_at(v, "items") {
+            out.push(Row { uri: text_at(v, "items/$i/${kind.word()}/uri"), added_ms: iso_ms(text_at(v, "items/$i/added_at")) })
+        }
+    }
+    out
+}
+
+/// "/me/library" takes as many as 40 things of any kind, named in the address.
+priv fn library_path(uris: [str], word: str) -> str {
+    let q = ""
+    for u in uris {
+        if !q.is_empty() { q.push(",") }
+        q.push(u)
+    }
+    let safe = ""
+    std.enc.push_percent(mut safe, q, .Component)
+    "/me/library$word?uris=$safe"
+}
+
+priv fn web_contains(mut s: Session, uris: Vec<Uri>) -> Vec<bool> needs { World } fails { Error } {
+    let out: Vec<bool> = []
+    let all = [u.text() for u in uris]
+    let at: u64 = 0
+    while at < all.len() {
+        let to = std.num.min(at + 40, all.len())
+        let v = web(mut s, .Get, library_path(all.view_of()[at..to], "/contains"), "", DOING_SAVED)?
+        if v.len() != to - at { fail .Garbled { doing: DOING_SAVED, why: "it did not answer for each" } }
+        for i in 0..to - at { out.push(flag_at(v, "$i")) }
+        at = to
+    }
+    out
+}
+
+/// It says how things are to be, so asking twice does no harm.
+priv fn web_set_saved(mut s: Session, uris: Vec<str>, on: bool) needs { World } fails { Error } {
+    let at: u64 = 0
+    while at < uris.len() {
+        let to = std.num.min(at + 40, uris.len())
+        let _ = web(mut s, if on { .Put } else { .Delete }, library_path(uris.view_of()[at..to], ""), "", if on { "saving" } else { "taking out of your library" })?
+        at = to
+    }
+}
+
+priv fn web_new_playlist(mut s: Session, name: str, about: str, public: bool) -> Uri needs { World } fails { Error } {
+    let doing = "making the playlist"
+    let known = [p.uri for p in web_playlists(mut s)?]
+    let body = "{\"name\":${quoted(name)},\"public\":$public,\"description\":${quoted(about)}}"
+    for _ in 0u64..3 {
+        match web_tell(mut s, .Post, "/me/playlists", body, doing)? {
+            .Done(b) => {
+                let v = std.json.Value.parse_bytes(b) ?? .Null
+                let uri = Uri.parse(text_at(v, "uri"))?
+                // The Web API makes some private ones public all the same.
+                if !public && flag_at(v, "public") { let _ = web(mut s, .Put, "/playlists/${uri.id.text()}", "{\"public\":false}", doing)? }
+                return uri
+            },
+            .Unsure(e) => {
+                Journal.note("it may have been made (${e.message()}); looking")
+                std.sys.Clock.sleep(std.time.millis(500))
+                for p in web_playlists(mut s)? { if p.name == name && !known.contains(p.uri) { return p.uri } }
+            },
+        }
+    }
+    fail .Network { doing, why: "no answer came" }
+}
+
+/// The same changes by the Web API. It has no exact word for some of them, and then fails with `NoApp`, before
+/// anything is done, so that the other way is taken.
+priv fn web_change(mut s: Session, list: Option<Uri>, p: Playlist, plan: Plan, after: Vec<Row>) -> Told needs { World } fails { Error } {
+    let .Some(uri) = list else { fail .NoApp }
+    let items = "/playlists/${uri.id.text()}/items"
+    let told: Told = .Done([])
+    match plan {
+        .Add { rows, place } => {
+            for r in rows { if r.uri.starts_with("spotify:local:") { fail .NoApp } }
+            let at = find_place(p.rows, place)
+            let from: u64 = 0
+            while from < rows.len() {
+                let to = std.num.min(from + 100, rows.len())
+                told = web_tell(mut s, .Post, items, "{\"uris\":${quoted_list([rows[i].uri.clone() for i in from..to])},\"position\":${at + from}}", DOING_EDIT)?
+                if told is .Unsure(_) { return told }
+                from = to
+            }
+        },
+        .Remove { picks } => {
+            // It takes out every copy of a song at once, so all of them must be meant.
+            let names: Vec<str> = []
+            for x in picks {
+                if x.row.uri.starts_with("spotify:local:") { fail .NoApp }
+                if !names.contains(x.row.uri) { names.push(x.row.uri.clone()) }
+            }
+            for r in after { if names.contains(r.uri) { fail .NoApp } }
+            let from: u64 = 0
+            while from < names.len() {
+                let to = std.num.min(from + 100, names.len())
+                let gone = std.text.join(["{\"uri\":${quoted(names[i])}}" for i in from..to], ",")
+                told = web_tell(mut s, .Delete, items, "{\"items\":[$gone],\"snapshot_id\":${quoted(web_snapshot(told, p))}}", DOING_EDIT)?
+                if told is .Unsure(_) { return told }
+                from = to
+            }
+        },
+        .Move { picks, .. } => {
+            // One row after the other, each to its place in the list as the ones before left it.
+            let now = p.rows.clone()
+            let first: u64 = 0
+            while first < now.len() && now[first].uri == after[first].uri && now[first].added_ms == after[first].added_ms { first += 1 }
+            for to in first..now.len() {
+                if now[to].uri == after[to].uri && now[to].added_ms == after[to].added_ms { continue }
+                let from = to
+                while from < now.len() && !(now[from].uri == after[to].uri && now[from].added_ms == after[to].added_ms) { from += 1 }
+                if from == now.len() || picks.is_empty() { fail .NoApp }
+                // As many neighbours as go along.
+                let n: u64 = 1
+                while from + n < now.len() && to + n < after.len() && now[from + n].uri == after[to + n].uri && now[from + n].added_ms == after[to + n].added_ms { n += 1 }
+                told = web_tell(mut s, .Put, items, "{\"range_start\":$from,\"insert_before\":$to,\"range_length\":$n,\"snapshot_id\":${quoted(web_snapshot(told, p))}}", DOING_EDIT)?
+                if told is .Unsure(_) { return told }
+                let next: Vec<Row> = []
+                for i in 0..to { next.push(now[i].clone()) }
+                for i in from..from + n { next.push(now[i].clone()) }
+                for i in to..from { next.push(now[i].clone()) }
+                for i in from + n..now.len() { next.push(now[i].clone()) }
+                now = move next
+            }
+        },
+        .Words { name, about } => {
+            let fields: Vec<str> = []
+            if name is .Some(n) { fields.push("\"name\":${quoted(n)}") }
+            // Spotify refuses to take the words away here.
+            if about is .Some(t) { if t.is_empty() { fail .NoApp } else { fields.push("\"description\":${quoted(t)}") } }
+            return web_tell(mut s, .Put, "/playlists/${uri.id.text()}", "{${std.text.join(fields, ",")}}", DOING_EDIT)?
+        },
+        .Show { .. } | .Retitle { .. } => fail .NoApp,
+    }
+    if told is .Done(b) { return .Done(revision_of(text_at(std.json.Value.parse_bytes(b) ?? .Null, "snapshot_id"))) }
+    told
+}
+
+/// The state the last answer named, or else the one we know.
+priv fn web_snapshot(t: Told, p: Playlist) -> str {
+    if t is .Done(b) {
+        let now = text_at(std.json.Value.parse_bytes(b) ?? .Null, "snapshot_id")
+        if !now.is_empty() { return now }
+    }
+    snapshot_of(p.revision)
+}

@@ -1,0 +1,118 @@
+/// The two ends against each other, without a line between them.
+namespace bloodify.wire
+
+struct Two { engine: bloodify.State, page: bloodify.State, near: End, far: End }
+
+/// An engine with a list of `n` songs, and a page that was told of it.
+fn two(n: u64) -> Two {
+    let songs = [bloodify.Song { uri: "s:$i", name: "Song $i", ms: 1000 } for i in 0..n]
+    let t = Two { engine: bloodify.State {}, page: bloodify.State {}, near: End.engine(3), far: End.page(3) }
+    // The page has seen other songs before, so that no number is the same.
+    let _ = t.page.lib.songs.put(bloodify.Song { uri: "s:${n / 2}" })
+    let news = bloodify.News.List { list: bloodify.List { uri: "l", name: "L", rows: [bloodify.Row { song: i.to_u32(), mark: "$i" } for i in 0..n], total: n }, songs }
+    t.engine.news(news.clone(), mut ui.Cmds.new<bloodify.Msg>())
+    pass(mut t, news)
+    let first = t.near.tell(t.engine)
+    assert t.far.hear(mut t.page, over(first)) == .Taken { song: false, loud: true, tone: true }
+    t
+}
+fn pass(mut t: Two, news: bloodify.News) {
+    let ns = numbers(t.engine.lib.songs, news)
+    t.near.numbered(t.engine.lib.songs, news, ns)
+    t.page.news(news.clone(), mut ui.Cmds.new<bloodify.Msg>())
+    t.far.numbered(t.page.lib.songs, news, ns)
+}
+/// As it comes out at the other end.
+fn over(t: Told) -> Told {
+    let b = packed_page(.Play { told: t.clone(), orders: [] })
+    if read_page(b) is .Some(m) { if move m is .Play { told, .. } { return told } }
+    assert false
+    Told {}
+}
+fn does(mut s: bloodify.State, move m: bloodify.Msg) { bloodify.on(mut s, move m, mut ui.Cmds.new<bloodify.Msg>()) }
+fn names(s: bloodify.State, es: Vec<bloodify.Entry>) -> Vec<str> { [s.lib.songs.get(e.song).uri.clone() for e in es] }
+fn alike(t: Two) -> bool {
+    names(t.engine, t.engine.queue.rest) == names(t.page, t.page.queue.rest) && names(t.engine, t.engine.queue.mine) == names(t.page, t.page.queue.mine) && names(t.engine, t.engine.queue.past) == names(t.page, t.page.queue.past)
+        && t.engine.playing == t.page.playing && t.engine.play.on == t.page.play.on && t.engine.queue.context.len() == t.page.queue.context.len()
+}
+
+test "a page plays a long list: little is said, and little again for the next song" {
+    let t = two(10_000)
+    does(mut t.page, .PlayList { uri: "l", mixed: false })
+    let told = t.far.tell(t.page)
+    let size = packed_page(.Play { told: told.clone(), orders: [] }).len()
+    assert size < 160_000
+    assert t.near.hear(mut t.engine, over(told)) is .Taken { song: true, .. }
+    assert alike(t) && t.engine.queue.rest.len() == 9999
+    does(mut t.page, .Next)
+    let next = t.far.tell(t.page)
+    assert packed_page(.Play { told: next.clone(), orders: [] }).len() < 200
+    assert t.near.hear(mut t.engine, over(next)) is .Taken { song: true, .. }
+    assert alike(t)
+    assert t.near.tell(t.engine).is_empty() && t.far.tell(t.page).is_empty()
+}
+
+test "the engine goes on to the next song and the page has it" {
+    let t = two(20)
+    does(mut t.page, .PlayList { uri: "l", mixed: true })
+    assert t.near.hear(mut t.engine, over(t.far.tell(t.page))) is .Taken { .. }
+    t.engine.told(.Ended(t.engine.playing), mut ui.Cmds.new<bloodify.Msg>())
+    assert t.far.hear(mut t.page, over(t.near.tell(t.engine))) is .Taken { song: true, .. }
+    assert alike(t) && t.engine.queue.past.len() == 1
+}
+
+test "both change it at once: the engine's stands, and the page hears it whole" {
+    let t = two(20)
+    does(mut t.page, .PlayList { uri: "l", mixed: false })
+    assert t.near.hear(mut t.engine, over(t.far.tell(t.page))) is .Taken { .. }
+    t.engine.told(.Ended(t.engine.playing), mut ui.Cmds.new<bloodify.Msg>())
+    let theirs = t.near.tell(t.engine)
+    does(mut t.page, .Next)
+    let ours = t.far.tell(t.page)
+    assert t.near.hear(mut t.engine, over(ours)) is .Stale
+    t.near.lost()
+    assert t.far.hear(mut t.page, over(theirs)) is .Stale
+    assert t.far.hear(mut t.page, over(t.near.tell(t.engine))) is .Taken { .. }
+    assert alike(t)
+}
+
+test "a change of a list arrives by the other's numbers" {
+    let t = two(20)
+    let names: Vec<Named> = []
+    let n = t.page.lib.songs.find("s:7") ?? 0
+    let x = t.far.tell_edit(t.page.lib.songs, .Add { list: "l", rows: [bloodify.Row { song: n, mark: "new:1" }], before: "3" }, mut names)
+    t.near.learn(mut t.engine.lib.songs, names)
+    let .Some(y) = t.near.read_edit(x) else { return }
+    t.engine.lib.edit(9, y)
+    assert names.is_empty() && t.engine.lib.list("l") is .Some(l) && l.rows.len() == 21 && t.engine.lib.songs.get(l.rows[3].song).uri == "s:7"
+}
+
+test "a list that is sorted no more stays so after a reload" {
+    let t = two(20)
+    t.page.place = .List("l")
+    does(mut t.page, .SortBy(.Title))
+    restore_kept(mut t.engine, kept_of(mut t.page))
+    assert t.engine.sorts.contains("l")
+    t.engine.looks.set.insert("a/b", 1.0)
+    while t.page.sorts.contains("l") { does(mut t.page, .SortBy(.Title)) }
+    restore_kept(mut t.engine, kept_of(mut t.page))
+    assert !t.engine.sorts.contains("l") && t.engine.looks.set.is_empty()
+}
+
+test "a sorted list plays in its order on both sides" {
+    let t = two(20)
+    t.page.place = .List("l")
+    while !(t.page.sorted() is .Some(o) && o.down) { does(mut t.page, .SortBy(.Title)) }
+    does(mut t.page, .PlayList { uri: "l", mixed: false })
+    assert t.near.hear(mut t.engine, over(t.far.tell(t.page))) is .Taken { .. }
+    assert alike(t)
+    let .Some(r) = t.page.row(0) else {
+        assert false
+        return
+    }
+    let .Some(n) = t.engine.play.song else {
+        assert false
+        return
+    }
+    assert t.engine.lib.songs.get(n).uri == t.page.lib.songs.get(r.song).uri && r.mark != "0"
+}

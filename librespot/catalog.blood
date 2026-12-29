@@ -1,0 +1,283 @@
+/// Albums, artists and shows, and cards: the few facts a list or a search result shows of anything.
+namespace librespot
+
+/// Anything on Spotify in a few words, for a list, a shelf or a search result.
+pub struct Card {
+    pub uri: Uri
+    pub name: str = ""
+    /// Its artists, owner or publisher.
+    pub by: str = ""
+    /// A year, a kind, a length: whatever fits beside it.
+    pub note: str = ""
+    pub covers: Vec<Cover> = []
+}
+
+pub struct Album {
+    pub uri: Uri
+    pub name: str = ""
+    pub artists: Vec<str> = []
+    pub artist_uris: Vec<Uri> = []
+    /// "album", "single", "EP", "compilation"
+    pub kind: str = "album"
+    /// "2013", "2013-05" or "2013-05-17", as well as Spotify knows it.
+    pub date: str = ""
+    pub label: str = ""
+    pub covers: Vec<Cover> = []
+    /// Its songs in their order; `Session.tracks` knows more of them, their disc and number too.
+    pub songs: Vec<Uri> = []
+    pub copyrights: Vec<str> = []
+}
+
+pub struct Artist {
+    pub uri: Uri
+    pub name: str = ""
+    pub covers: Vec<Cover> = []
+    pub about: str = ""
+    /// The songs most heard now, in the account's country.
+    pub popular: Vec<Uri> = []
+    pub albums: Vec<Uri> = []
+    pub singles: Vec<Uri> = []
+    pub compilations: Vec<Uri> = []
+    pub appears_on: Vec<Uri> = []
+}
+
+pub struct Podcast {
+    pub uri: Uri
+    pub name: str = ""
+    pub about: str = ""
+    pub by: str = ""
+    pub covers: Vec<Cover> = []
+    /// The newest first, as Spotify gives them.
+    pub episodes: Vec<Uri> = []
+    /// Spotify lists some audiobooks among the shows; they do not play here.
+    pub audiobook: bool = false
+}
+
+priv const DOING_CATALOG: str = "reading the catalogue"
+
+priv fn uri_in(message: [u8], kind: Kind) -> Option<Uri> {
+    let id = deep(message, [1], DOING_CATALOG) ?? []
+    if Id.from_bytes(id) is .Some(x) { .Some(Uri { kind, id: x }) } else { .None }
+}
+
+/// A Date as "2013-05-17", as far as it goes.
+priv fn date_words(data: [u8]) -> str fails { Error } {
+    let out = ""
+    for p in parts(data, DOING_CATALOG)? {
+        let n = zigzag(p.value)
+        if p.n == 1 { out = "$n" }
+        if (p.n == 2 || p.n == 3) && n > 0 { out.push(if n < 10 { "-0$n" } else { "-$n" }) }
+    }
+    out
+}
+
+priv fn read_album(uri: Uri, data: [u8]) -> Album fails { Error } {
+    let a = Album { uri }
+    let kind_words = ""
+    for p in parts(data, DOING_CATALOG)? {
+        let b = cut(data, p)
+        match p.n {
+            2 => { a.name = words(b) },
+            3 => if uri_in(b, .Artist) is .Some(u) {
+                a.artist_uris.push(u)
+                a.artists.push(words(deep(b, [2], DOING_CATALOG)?))
+            },
+            4 => { a.kind = match p.value { 2 => "single", 3 => "compilation", 4 => "EP", 5 => "audiobook", 6 => "podcast", _ => "album" } },
+            5 => { a.label = words(b) },
+            6 => { a.date = date_words(b)? },
+            11 => for q in parts(b, DOING_CATALOG)? {
+                if q.n == 3 && uri_in(cut(b, q), .Track) is .Some(u) { a.songs.push(u) }
+            },
+            13 => a.copyrights.push(words(deep(b, [2], DOING_CATALOG)?)),
+            17 => read_covers(b, mut a.covers)?,
+            20 => { kind_words = words(b) },
+            _ => {},
+        }
+    }
+    if kind_words == "ep" || kind_words == "EP" { a.kind = "EP" }
+    a
+}
+
+priv fn first_albums(group: [u8], mut out: Vec<Uri>) fails { Error } {
+    for p in parts(group, DOING_CATALOG)? {
+        if p.n == 1 && uri_in(cut(group, p), .Album) is .Some(u) {
+            // The others of a group are the same record for other countries.
+            out.push(u)
+            return
+        }
+    }
+}
+
+priv fn read_artist(uri: Uri, data: [u8], country: str) -> Artist fails { Error } {
+    let a = Artist { uri }
+    let ours = false
+    for p in parts(data, DOING_CATALOG)? {
+        let b = cut(data, p)
+        match p.n {
+            2 => { a.name = words(b) },
+            4 => {
+                let place = words(deep(b, [1], DOING_CATALOG)?)
+                if place == country || (place == "ZZ" && !ours) {
+                    ours = place == country
+                    a.popular = []
+                    for q in parts(b, DOING_CATALOG)? {
+                        if q.n == 2 && uri_in(cut(b, q), .Track) is .Some(u) { a.popular.push(u) }
+                    }
+                }
+            },
+            5 => first_albums(b, mut a.albums)?,
+            6 => first_albums(b, mut a.singles)?,
+            7 => first_albums(b, mut a.compilations)?,
+            8 => first_albums(b, mut a.appears_on)?,
+            11 => if a.covers.is_empty() {
+                let w = proto.Writer.new()
+                w.message(1, b)
+                read_covers(w.view_of(), mut a.covers)?
+            },
+            12 => if a.about.is_empty() { a.about = words(deep(b, [1], DOING_CATALOG)?) },
+            17 => {
+                a.covers = []
+                read_covers(b, mut a.covers)?
+            },
+            _ => {},
+        }
+    }
+    a
+}
+
+priv fn read_show(uri: Uri, data: [u8]) -> Podcast fails { Error } {
+    let w = Podcast { uri }
+    for p in parts(data, DOING_CATALOG)? {
+        let b = cut(data, p)
+        match p.n {
+            2 => { w.name = words(b) },
+            64 => { w.about = words(b) },
+            66 => { w.by = words(b) },
+            69 => read_covers(b, mut w.covers)?,
+            70 => if uri_in(b, .Episode) is .Some(u) { w.episodes.push(u) },
+            89 => { w.audiobook = p.value != 0 },
+            _ => {},
+        }
+    }
+    w
+}
+
+/// Many albums at once, in the order asked, `.None` for each that Spotify does not know.
+pub fn Session.albums(mut s: Session, uris: Vec<Uri>) -> Vec<Option<Album>> needs { World } fails { Error } {
+    let found = records(mut s, uris)?
+    let out: Vec<Option<Album>> = []
+    for u in uris { out.push(if found.get_view(u) is .Some(b) { .Some(read_album(u, b.view_of())?) } else { .None }) }
+    out
+}
+
+pub fn Session.album(mut s: Session, uri: Uri) -> Album needs { World } fails { Error } {
+    if !(uri.kind is .Album) { fail .BadLink { text: uri.text() } }
+    if s.albums([uri])?[0] is .Some(a) { return a.clone() }
+    fail .NotFound { what: "that album" }
+}
+
+pub fn Session.artist(mut s: Session, uri: Uri) -> Artist needs { World } fails { Error } {
+    if !(uri.kind is .Artist) { fail .BadLink { text: uri.text() } }
+    let found = records(mut s, [uri])?
+    if found.get_view(uri) is .Some(b) { return read_artist(uri, b.view_of(), s.account.country)? }
+    fail .NotFound { what: "that artist" }
+}
+
+pub fn Session.show(mut s: Session, uri: Uri) -> Podcast needs { World } fails { Error } {
+    if !(uri.kind is .Show) { fail .BadLink { text: uri.text() } }
+    let found = records(mut s, [uri])?
+    if found.get_view(uri) is .Some(b) { return read_show(uri, b.view_of())? }
+    fail .NotFound { what: "that show" }
+}
+
+/// The wide picture on top of an artist's page; "" when they have none, or Spotify's web player asks for it in a new way.
+pub fn Session.banner(mut s: Session, artist: Uri) -> str needs { World } {
+    let v = try { graph(mut s, "queryArtistOverview", "{\"uri\":\"$artist\",\"locale\":\"\",\"includePrerelease\":false,\"preReleaseV2\":false}", "reading an artist's picture")? } catch { e => {
+        Journal.note("no wide picture: ${e.message()}")
+        return ""
+    } }
+    let best = ""
+    let wide: u32 = 0
+    for at in ["data/artistUnion/headerImage/data/sources", "data/artistUnion/visuals/headerImage/sources"] {
+        for c in pictures_at(v, at) { if best.is_empty() || c.width > wide {
+            best = c.url.clone()
+            wide = c.width
+        } }
+    }
+    best
+}
+
+/// Artists whose listeners hear this one too. Spotify's record of the artist names them; when it does not, a named
+/// query does; and when that is not known any more, they are the ones on this artist's radio.
+pub fn Session.related(mut s: Session, artist: Uri) -> Vec<Card> needs { World } fails { Error } {
+    let found = records(mut s, [artist])?
+    let uris: Vec<Uri> = []
+    if found.get_view(artist) is .Some(b) {
+        for p in parts(b.view_of(), DOING_CATALOG)? {
+            if p.n == 15 && uri_in(cut(b.view_of(), p), .Artist) is .Some(u) { uris.push(u) }
+        }
+    }
+    if !uris.is_empty() { return [c.clone() for c in s.cards(uris)?] }
+    let v = try { graph(mut s, "queryArtistRelated", "{\"uri\":\"$artist\"}", "reading related artists")? } catch { e => {
+        if !e.is_way_bound() { fail e }
+        Journal.note("another way: ${e.message()}")
+        for t in s.tracks(s.radio(artist)?)? {
+            if t is .Some(x) { for u in x.artist_uris { if u != artist && !uris.contains(u) { uris.push(u) } } }
+        }
+        return s.cards(uris)?
+    } }
+    let list = "data/artistUnion/relatedContent/relatedArtists/items"
+    let out: Vec<Card> = []
+    for i in 0..count_at(v, list) {
+        let u = Uri.parse(text_at(v, "$list/$i/uri")) ?? continue
+        out.push(Card { uri: u, name: text_at(v, "$list/$i/profile/name"), covers: pictures_at(v, "$list/$i/visuals/avatarImage/sources") })
+    }
+    out
+}
+
+/// A few words about anything, in the order asked. What Spotify does not know any more is left out.
+pub fn Session.cards(mut s: Session, uris: Vec<Uri>) -> Vec<Card> needs { World } fails { Error } {
+    let found = records(mut s, uris)?
+    let m = market(s)
+    // A playlist's head is a question of its own.
+    let lists = [u for u in uris if u.kind is .Playlist]
+    let heads: Map<Uri, Card> = Map.new()
+    let bodies: Vec<Result<Playlist, Error>> = playlist_heads(mut s, lists)
+    for i in 0..lists.len() {
+        if bodies[i] is .Ok(p) { heads.insert(lists[i], Card { uri: lists[i], name: p.name.clone(), by: p.owner.clone(), note: "${p.total} songs", covers: p.covers.clone() }) }
+    }
+    let out: Vec<Card> = []
+    for u in uris {
+        if heads.get_view(u) is .Some(c) { out.push(c.to_owned()) }
+        let .Some(b) = found.get_view(u) else { continue }
+        match u.kind {
+            .Album => {
+                let a = read_album(u, b.view_of())?
+                out.push(Card { uri: u, name: a.name.clone(), by: std.text.join(a.artists, ", "), note: "${year_of(a.date)} ${a.kind}", covers: a.covers.clone() })
+            },
+            .Artist => {
+                let a = read_artist(u, b.view_of(), "")?
+                out.push(Card { uri: u, name: a.name.clone(), covers: a.covers.clone() })
+            },
+            .Show => {
+                let w = read_show(u, b.view_of())?
+                out.push(Card { uri: u, name: w.name.clone(), by: w.by.clone(), note: "${w.episodes.len()} episodes", covers: w.covers.clone() })
+            },
+            .Track | .Episode => {
+                let t = if u.kind is .Track { read_track(u, b.view_of(), m)? } else { read_episode(u, b.view_of(), m)? }
+                out.push(Card { uri: u, name: t.name.clone(), by: t.artist_line(), note: minutes(t.ms), covers: t.covers.clone() })
+            },
+            .Playlist => {},
+        }
+    }
+    out
+}
+
+priv fn year_of(date: str) -> str { if date.len() >= 4 { date[0..4].clone() } else { date.clone() } }
+
+/// "3:07"
+pub fn minutes(ms: u64) -> str {
+    let s = ms / 1000
+    let two = if s % 60 < 10 { "0" } else { "" }
+    "${s / 60}:$two${s % 60}"
+}

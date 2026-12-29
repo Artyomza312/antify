@@ -1,0 +1,192 @@
+namespace visuals.page
+
+// What the browser calls. One handle holds the ear, the visual and its settings; text goes out through `text`.
+
+pub struct Page {
+    priv ear: visuals.Ear
+    priv visual: Option<visuals.Visual>
+    priv set: Vec<shader.Setting>
+    priv tokens: Vec<shader.Setting>
+    priv text: str
+    priv heard: Vec<f32>
+    priv song: Vec<f32>
+}
+
+@export("vis_open")
+pub fn open() -> u64 {
+    std.hot.box_new(Page { ear: visuals.Ear.new(), visual: .None, set: [], tokens: [], text: "", heard: [], song: [] })
+}
+
+/// Interleaved stereo at 44,100 Hz.
+@export("vis_hear")
+pub fn hear(h: u64, samples: [f32]) {
+    let _ = std.hot.try_with_box_mut<Page, bool>(h, { mut p: Page =>
+        p.ear.hear(samples)
+        true
+    })
+}
+
+@export("vis_forget")
+pub fn forget(h: u64) {
+    let _ = std.hot.try_with_box_mut<Page, bool>(h, { mut p: Page =>
+        p.ear.forget()
+        true
+    })
+}
+
+priv fn quoted(mut out: str, s: str) { out.push(std.json.encode(s)) }
+
+/// Reads a visual. 1, and `text` describes it; or 0, and `text` says what is wrong. The old one stays until a good one.
+@export("vis_read")
+pub fn read(h: u64, source: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Page, u32>(h, { mut p: Page =>
+        let text = std.text.from_utf8_lossy(source)
+        let out: str = ""
+        let made: Result<visuals.Visual, visuals.Problem> = try visuals.Visual.read(text)
+        match move made {
+            .Err(e) => {
+                out.push("{\"line\":${e.line},\"what\":")
+                quoted(mut out, e.what)
+                out.push(",\"fix\":")
+                quoted(mut out, e.fix)
+                out.push("}")
+                p.text = out
+                0
+            }
+            .Ok(v) => {
+                out.push("{\"name\":")
+                quoted(mut out, v.name())
+                out.push(",\"about\":")
+                quoted(mut out, v.about())
+                out.push(",\"blurs\":${v.blurs()},\"sliders\":[")
+                let first: bool = true
+                for s in v.sliders() {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push("{\"kind\":\"${s.control.name()}\",\"name\":")
+                    quoted(mut out, s.name)
+                    out.push(",\"label\":")
+                    quoted(mut out, s.label)
+                    out.push(",\"value\":")
+                    quoted(mut out, s.default)
+                    out.push(",\"min\":${shader.fnum(s.min)},\"max\":${shader.fnum(s.max)},\"step\":${shader.fnum(s.step)},\"options\":${std.json.encode(s.options)}}")
+                }
+                // Lines before the visual's own in the whole module, for what the browser says about it.
+                out.push("],\"head\":${shader.line_count(shader.WGSL_HOST) + shader.line_count(shader.WGSL_PRELUDE)},\"wgsl\":")
+                quoted(mut out, v.wgsl().to_owned())
+                out.push("}")
+                p.text = out
+                p.set = []
+                p.visual = .Some(v)
+                1
+            }
+        }
+    }) ?? 0
+}
+
+/// Copies what `text` holds; with no room, only answers its length.
+@export("vis_text")
+pub fn text(h: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Page, u32>(h, { mut p: Page =>
+        for i in 0..std.num.min(out.len(), p.text.len()) { out[i] = p.text.byte(i) }
+        p.text.len().to_u32()
+    }) ?? 0
+}
+
+/// Sets one slider, `name=value`. 0 when the visual refuses it.
+@export("vis_set")
+pub fn set(h: u64, pair: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Page, u32>(h, { mut p: Page =>
+        let s = std.text.from_utf8_lossy(pair)
+        let cut = s.find("=") ?? 0
+        let next: Vec<shader.Setting> = []
+        for one in p.set {
+            if one.name != s[0..cut] { next.push(one.clone()) }
+        }
+        next.push(shader.Setting { name: s[0..cut].clone(), value: s[cut + 1..s.len()].clone() })
+        let good = match p.visual {
+            .Some(v) => (try v.pack(next, p.tokens, visuals.Signals {})).is_ok(),
+            .None => false,
+        }
+        if good { p.set = next }
+        if good { 1 } else { 0 }
+    }) ?? 0
+}
+
+/// Colours from a cover: rows of red, green, blue, alpha. None of them: the visual's own colours again. `text` lists them.
+@export("vis_cover")
+pub fn cover(h: u64, pixels: [u8]) {
+    let _ = std.hot.try_with_box_mut<Page, bool>(h, { mut p: Page =>
+        p.tokens = visuals.cover_tokens(pixels)
+        let parts: Vec<str> = ["${std.json.encode(t.name)}:${std.json.encode(t.value)}" for t in p.tokens]
+        p.text = "{${std.text.join(parts, ",")}}"
+        true
+    })
+}
+
+/// Everything one picture needs: the frame (32 bytes), the parameters, what the ear packs (8832 floats), and the signals (29).
+/// Answers how many bytes of parameters there are, 0 without a visual.
+@export("vis_frame")
+pub fn frame(h: u64, width: u32, height: u32, time: f32, count: u32, pace: f32, mut frame_: [u8], mut params: [u8], mut heard: [f32], mut signals: [f32]) -> u32 {
+    std.hot.try_with_box_mut<Page, u32>(h, { mut p: Page =>
+        let now = p.ear.signals()
+        now.pace = pace
+        let values = now.values()
+        for i in 0..std.num.min(signals.len(), values.len()) { signals[i] = values[i] }
+        let f = visuals.pack_frame(width.to_u64(), height.to_u64(), time, count.to_u64(), p.ear.past_part())
+        for i in 0..std.num.min(frame_.len(), f.len()) { frame_[i] = f[i] }
+        p.ear.pack(mut p.heard)
+        for i in 0..std.num.min(heard.len(), p.heard.len()) { heard[i] = p.heard[i] }
+        let packed: Vec<u8> = match p.visual {
+            .Some(v) => v.pack(p.set, p.tokens, now) ?? [],
+            .None => [],
+        }
+        for i in 0..std.num.min(params.len(), packed.len()) { params[i] = packed[i] }
+        packed.len().to_u32()
+    }) ?? 0
+}
+
+/// The page's own shader, and the visuals that come with it: `text` has {"show": ..., "looks": [{"id", "source"}], "starter": ...}.
+@export("vis_looks")
+pub fn looks(h: u64) {
+    let _ = std.hot.try_with_box_mut<Page, bool>(h, { mut p: Page =>
+        let out: str = "{\"show\":"
+        quoted(mut out, visuals.SHOW_WGSL)
+        out.push(",\"starter\":")
+        quoted(mut out, visuals.STARTER)
+        out.push(",\"looks\":[")
+        let first: bool = true
+        for l in visuals.looks() {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"id\":")
+            quoted(mut out, l.id)
+            out.push(",\"source\":")
+            quoted(mut out, l.source)
+            out.push("}")
+        }
+        out.push("]}")
+        p.text = out
+        true
+    })
+}
+
+/// Makes the demo song and answers its number of samples; `vis_song_part` copies them out from `from` on.
+@export("vis_song")
+pub fn song(h: u64) -> u32 {
+    std.hot.try_with_box_mut<Page, u32>(h, { mut p: Page =>
+        p.song = visuals.songs.demo()
+        p.song.len().to_u32()
+    }) ?? 0
+}
+
+@export("vis_song_part")
+pub fn song_part(h: u64, from: u32, mut out: [f32]) {
+    let _ = std.hot.try_with_box_mut<Page, bool>(h, { mut p: Page =>
+        for i in 0..out.len() {
+            let at = from.to_u64() + i
+            out[i] = if at < p.song.len() { p.song[at] } else { 0.0 }
+        }
+        true
+    })
+}

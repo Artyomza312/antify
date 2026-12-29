@@ -1,0 +1,721 @@
+/// The player: a thread of its own that takes a song's bytes through the decoder and the equalizer to the speaker. It
+/// never waits for the network: songs are opened by the library's thread and handed over. The next song is loaded ahead
+/// and written right behind the last frame of the one before.
+namespace bloodify
+
+/// What the player's thread is sent: orders from the window, songs from the library's thread.
+pub enum ToPlayer {
+    /// `nth` counts them: what the player tells of its place says which was the last it had obeyed.
+    Order { o: Order, nth: u64 }
+    /// The song from the last time and its place: it is made ready up to the first samples, and waits. Playing it then only
+    /// has to start the speaker; until then no output is touched.
+    Prime { uri: str, ms: u64 }
+    /// A song may be wanted soon: the pointer is on it.
+    Warm(str)
+    Opened { uri: str, song: librespot.Song }
+    NotOpened { uri: str, why: str, passing: bool, refused: Refused = .No }
+    Quit
+}
+
+/// Whether Spotify kept a song's key: from an account that never got one since the sign-in, or for now.
+@derive(Copy, Eq, Show, bind.Pack) pub enum Refused { No, Account, Now }
+
+/// What the player asks of the library's thread.
+pub enum Errand { Open(str), Renew { uri: str, song: librespot.Song } }
+
+/// What is heard right now, for the window and the visuals.
+@derive(Copy)
+pub struct Now {
+    /// The playing that is heard, and its place in ms.
+    pub ticket: u64 = 0
+    pub ms: u64 = 0
+    pub playing: bool = false
+    /// Frames heard since `turn` last changed; the ring counts the same way.
+    pub heard: u64 = 0
+    pub turn: u64 = 0
+    /// How long the output took from the wish to the first sound, the last time.
+    pub speaker_ms: u64 = 0
+    /// The last order this place already follows.
+    pub nth: u64 = 0
+    /// When this was so. The player looks at the speaker only as often as it must; between its looks the clock tells.
+    pub at_ns: u64 = 0
+    /// Whose this is: Soloist's, or the player's here. The window says who may write it.
+    pub solo: bool = false
+}
+
+/// The nanoseconds of sound since then, at the moment `t`.
+pub fn Now.since(n: Now, t: u64) -> u64 { if n.playing && t > n.at_ns { std.num.min(t - n.at_ns, 150_000_000) } else { 0 } }
+
+/// The last half second that was written to the speaker, a fifth of it not heard yet: the visuals take what is heard.
+pub struct Ring { priv data: Vec<f32>, pub end: u64 = 0, pub turn: u64 = 0 }
+pub fn Ring.new() -> Ring { Ring { data: Vec.filled(RING * 2, 0.0) } }
+const RING: u64 = 22_050
+
+fn Ring.add(mut r: Ring, xs: [f32]) {
+    let at = r.end % RING * 2
+    for x in xs {
+        r.data[at] = x
+        at += 1
+        if at == RING * 2 { at = 0 }
+    }
+    r.end += xs.len() / 2
+}
+
+/// Copies the frames `from..to` into `out`, as far as they are still there. Answers the first it has.
+pub fn Ring.part(r: Ring, from: u64, to: u64, mut out: Vec<f32>) -> u64 {
+    out.clear()
+    let end = std.num.min(to, r.end)
+    let first = std.num.max(from, if r.end > RING { r.end - RING } else { 0 })
+    let i = first
+    while i < end {
+        let k = i % RING * 2
+        out.push(r.data[k])
+        out.push(r.data[k + 1])
+        i += 1
+    }
+    first
+}
+
+/// Where a song's samples come from.
+linear struct Reel {
+    ticket: u64
+    uri: str
+    /// One, or none for a file.
+    song: Vec<librespot.Song>
+    file: Option<sound.File>
+    decoder: vorbis.Decoder
+    /// The song's frame that its first sample here is.
+    base: u64
+    over: bool
+}
+
+priv struct Parked { uri: str, song: librespot.Song }
+@derive(Eq) priv struct Wanted { ticket: u64, uri: str, from_ms: u64, paused: bool, since: u64 }
+
+/// Songs kept open besides the one that plays: the next one, and the one that was pressed last. Each holds its file as
+/// Spotify sends it, about 10 MB; of the samples only what the speaker takes next is there.
+const PARKED_MOST: u64 = 2
+
+pub linear struct Deck {
+    priv speaker: Option<sound.Speaker>
+    /// Without a device: a test pulls the samples.
+    priv silent: bool
+    priv pulled: Vec<f32>
+    priv eq: sound.Eq
+    priv volume: f64
+    priv gain: f32
+    priv reel: Option<Reel>
+    /// The song that waits to be opened.
+    priv want: Option<Wanted>
+    priv next: Option<(u64, str)>
+    /// What was made ready ahead; its reel, or its wish for one, has the ticket 0.
+    priv primed: Option<(str, u64)>
+    priv parked: Vec<Parked>
+    priv asked: Vec<str>
+    priv piece: Vec<u8>
+    priv block: Vec<f32>
+    priv sent: u64
+    /// Frames written since the last flush, and where in them the song that is heard began.
+    priv written: u64
+    priv began: u64
+    priv base: u64
+    priv heard_ticket: u64
+    /// The next song's first frame, once it is written.
+    priv follows: Option<(u64, u64)>
+    priv playing: bool
+    priv started: bool
+    priv since: u64
+    priv thin: bool
+    priv turn: u64
+    priv done: bool
+    priv nth: u64
+    /// When the song that plays, and the one that follows, want to be looked after for the disk; the end of time for never.
+    priv tend_at: u64
+    priv tend_next_at: u64
+    /// Milliseconds from the order to the first sound of the last song.
+    pub took_ms: u64
+    /// When the speaker was told to play, until its first sound is heard.
+    priv opening: u64
+    priv speaker_ms: u64
+}
+
+pub fn Deck.new(silent: bool) -> Deck {
+    let eq = sound.Eq.new()
+    eq.settle()
+    Deck {
+        speaker: .None, silent, pulled: [], eq, volume: 0.35, gain: 1.0, reel: .None, want: .None, next: .None, primed: .None, parked: [], asked: [], piece: Vec.filled(16_384, 0), block: [], sent: 0,
+        written: 0, began: 0, base: 0, heard_ticket: 0, follows: .None, playing: false, started: false, since: 0, thin: false, turn: 1, nth: 0, done: false, tend_at: 0, tend_next_at: 0, took_ms: 0, opening: 0, speaker_ms: 0,
+    }
+}
+
+priv fn Reel.close(move r: Reel) needs { sound.Mac, librespot.Web, librespot.Disk } {
+    let Reel { song, file, .. } = move r
+    for g in mut song { g.close() }
+    if move file is .Some(f) { sound.File.close(move f) }
+}
+
+pub fn Deck.close(move d: Deck) needs { sound.Mac, librespot.Web, librespot.Disk } {
+    let Deck { speaker, reel, parked, .. } = move d
+    if move speaker is .Some(s) { sound.Speaker.close(move s) }
+    if move reel is .Some(r) { Reel.close(move r) }
+    for p in mut parked { p.song.close() }
+}
+
+priv fn Reel.put_file(mut r: Reel, move f: sound.File) needs { sound.Mac } {
+    let old = std.mem.replace(mut r.file, .Some(move f))
+    if move old is .Some(x) { sound.File.close(move x) }
+}
+
+priv fn Deck.put_reel(mut d: Deck, move r: Reel) needs { sound.Mac, librespot.Web, librespot.Disk } {
+    let old = std.mem.replace(mut d.reel, .Some(move r))
+    if move old is .Some(x) { Reel.close(move x) }
+}
+
+const SPEAKER_MOST: u64 = 10_000_000_000
+
+/// The world of the player's thread.
+pub bundle DeckWorld = { sound.Mac, librespot.Web, librespot.Disk, librespot.Journal, std.sys.Clock }
+
+priv fn Deck.drop_reel(mut d: Deck) needs { sound.Mac, librespot.Web, librespot.Disk } {
+    let old = std.mem.replace(mut d.reel, .None)
+    if move old is .Some(r) { Reel.close(move r) }
+}
+
+/// Silence, and nothing left of what was written.
+priv fn Deck.hush(mut d: Deck, ring: std.sync.Mutex<Ring>) needs { sound.Mac } {
+    if d.speaker is .Some(s) {
+        s.pause()
+        s.flush()
+    }
+    d.block.clear()
+    d.sent = 0
+    d.written = 0
+    d.began = 0
+    d.follows = .None
+    d.started = false
+    d.done = false
+    d.turn += 1
+    ring.with { mut r =>
+        r.end = 0
+        r.turn = d.turn
+    }
+}
+
+priv fn Deck.ask(mut d: Deck, uri: str, errands: std.sync.Channel<ToLibrary>) {
+    if uri.starts_with("file:") || d.asked.contains(uri) || d.parked.any({ p => p.uri == uri }) { return }
+    d.asked.push(uri.clone())
+    let _ = errands.try_send(.Errand(.Open(uri.clone())))
+}
+
+/// `ms` after `t`; 0 is never.
+priv fn moment(t: u64, ms: u64) -> u64 { if ms == 0 { std.u64.MAX } else { t + ms * 1_000_000 } }
+
+/// Lets the song that plays, then the next one, bring what is missing of them to the disk, a small piece at a time and only
+/// as often as they ask for it.
+priv fn Deck.tend(mut d: Deck) needs { DeckWorld } {
+    let t = std.sys.Clock.now()
+    if t >= d.tend_at {
+        let taken = std.mem.replace(mut d.reel, .None)
+        d.tend_at = std.u64.MAX
+        if move taken is .Some(r) {
+            if r.song.len() > 0 { d.tend_at = moment(t, r.song[0].tend()) }
+            d.put_reel(move r)
+        }
+    }
+    if t >= d.tend_next_at {
+        d.tend_next_at = std.u64.MAX
+        if d.next is .Some((_, uri)) { for p in mut d.parked { if p.uri == uri { d.tend_next_at = moment(t, p.song.tend()) } } }
+    }
+}
+
+/// Takes one message. Answers whether to go on.
+pub fn Deck.take(mut d: Deck, move m: ToPlayer, ring: std.sync.Mutex<Ring>, errands: std.sync.Channel<ToLibrary>, told: std.sync.Channel<Told>) -> bool needs { DeckWorld } {
+    // Any of these may leave a song with something to fetch.
+    d.tend_at = 0
+    d.tend_next_at = 0
+    match move m {
+        .Quit => return false
+        .Prime { uri, ms } => {
+            let idle = (if d.reel is .Some(r) { r.ticket == 0 } else { true }) && (if d.want is .Some(w) { w.ticket == 0 } else { true })
+            let has = d.primed == .Some((uri.clone(), ms)) && (d.reel is .Some(_) || d.want is .Some(_))
+            if idle && !has {
+                d.primed = .Some((uri.clone(), ms))
+                d.obey(.Play { ticket: 0, uri, from_ms: ms, paused: true }, ring, errands, told)
+            }
+        }
+        .Warm(uri) => if d.want is .None { d.ask(uri, errands) }
+        .Order { o, nth } => {
+            d.nth = nth
+            d.obey(o, ring, errands, told)
+        }
+        .Opened { uri, song } => {
+            d.asked.retain { x => x != uri }
+            // One that went on after a failure of the network goes back to its place.
+            let want = d.want.clone()
+            if want is .Some(w) && w.uri == uri {
+                d.want = .None
+                d.begin(w, [song], ring, told)
+            } else {
+                d.parked.push(Parked { uri, song })
+                while d.parked.len() > PARKED_MOST {
+                    let keep = if d.next is .Some((_, u)) { u.clone() } else { "" }
+                    let i = if d.parked[0].uri == keep { 1u64 } else { 0 }
+                    let p = (try d.parked.remove(i)).ok() ?? break
+                    p.song.close()
+                }
+            }
+        }
+        .NotOpened { uri, why, passing, refused } => {
+            d.asked.retain { x => x != uri }
+            let want = d.want.clone()
+            if want is .Some(w) && w.uri == uri {
+                d.want = .None
+                let _ = told.try_send(.Failed { ticket: w.ticket, why, passing, refused })
+            } else if d.next.clone() is .Some((t, u)) && u == uri {
+                d.next = .None
+                let _ = told.try_send(.Failed { ticket: t, why, passing, refused })
+            }
+        }
+    }
+    true
+}
+
+priv fn Deck.obey(mut d: Deck, o: Order, ring: std.sync.Mutex<Ring>, errands: std.sync.Channel<ToLibrary>, told: std.sync.Channel<Told>) needs { DeckWorld } {
+    match o {
+        .Play { ticket, uri, from_ms, paused } => {
+            // It waits already, in the speaker's room.
+            if ticket != 0 && d.primed == .Some((uri.clone(), from_ms)) && d.reel is .Some(_) {
+                let taken = std.mem.replace(mut d.reel, .None)
+                if move taken is .Some(r) {
+                    d.primed = .None
+                    r.ticket = ticket
+                    d.put_reel(move r)
+                    d.heard_ticket = ticket
+                    d.since = std.sys.Clock.now()
+                    d.playing = !paused
+                    return
+                }
+            }
+            if ticket != 0 { d.primed = .None }
+            d.hush(ring)
+            d.next = .None
+            d.playing = !paused
+            let w = Wanted { ticket, uri: uri.clone(), from_ms, paused, since: std.sys.Clock.now() }
+            // The same song again needs no opening.
+            let same = if d.reel is .Some(r) { r.uri == uri && !r.song.is_empty() } else { false }
+            let song: Vec<librespot.Song> = []
+            if same {
+                let old = std.mem.replace(mut d.reel, .None)
+                if move old is .Some(r) {
+                    let Reel { song: g, file, .. } = move r
+                    song = g
+                    if move file is .Some(f) { sound.File.close(move f) }
+                }
+            } else {
+                d.drop_reel()
+                song = d.unpark(uri)
+            }
+            d.heard_ticket = ticket
+            d.base = from_ms * 441 / 10
+            if !song.is_empty() || uri.starts_with("file:") { d.begin(w, song, ring, told) } else {
+                d.want = .Some(w)
+                d.ask(uri, errands)
+            }
+        }
+        .Ready { ticket, uri } => {
+            d.next = .Some((ticket, uri.clone()))
+            d.ask(uri, errands)
+        }
+        .NoNext => d.next = .None
+        .Pause => {
+            d.playing = false
+            if d.speaker is .Some(s) { s.pause() }
+        }
+        .Resume => {
+            d.playing = true
+            if d.started && d.speaker is .Some(s) { s.resume() }
+        }
+        .Seek(ms) => d.seek(ms, ring)
+        .Volume(x) => {
+            d.volume = x.to_f64()
+            if d.speaker is .Some(s) { s.volume(d.volume) }
+        }
+        .Eq(c) => d.eq.set_curve(c)
+        .Stop => {
+            d.playing = false
+            d.hush(ring)
+            d.drop_reel()
+            d.want = .None
+            d.next = .None
+            // An answer that never came is not waited for: the next time it is asked for anew.
+            d.asked = []
+        }
+    }
+}
+
+/// The song if it is open already.
+priv fn Deck.unpark(mut d: Deck, uri: str) -> Vec<librespot.Song> {
+    let i = d.parked.find_index({ p => p.uri == uri }) ?? return []
+    let p = (try d.parked.remove(i)).ok() ?? return []
+    [p.song]
+}
+
+/// Threads a song: from now on `fill` finds its samples.
+priv fn Deck.begin(mut d: Deck, w: Wanted, move song: Vec<librespot.Song>, ring: std.sync.Mutex<Ring>, told: std.sync.Channel<Told>) needs { DeckWorld } {
+    d.drop_reel()
+    if d.speaker is .None {
+        let got = try { Option.Some(if d.silent { sound.Speaker.silent(sound.ROOM)? } else { sound.Speaker.open(sound.ROOM)? }) } catch { e => {
+            let _ = told.try_send(.Failed { ticket: w.ticket, why: "$e", passing: true, refused: .No })
+            .None
+        } }
+        let old = std.mem.replace(mut d.speaker, move got)
+        if move old is .Some(x) { sound.Speaker.close(move x) }
+        if d.speaker is .Some(s) { s.volume(d.volume) }
+    }
+    if d.speaker is .None { return }
+    let r = try { open_reel(w.ticket, w.uri, move song)? } catch { e => {
+        let _ = told.try_send(.Failed { ticket: w.ticket, why: "$e", passing: false, refused: .No })
+        return
+    } }
+    d.put_reel(move r)
+    d.heard_ticket = w.ticket
+    d.since = w.since
+    d.base = 0
+    d.done = false
+    if w.from_ms > 0 { d.seek(w.from_ms, ring) }
+    // Going to the place is a part of the way.
+    d.since = w.since
+    if w.ticket == 0 { let _ = told.try_send(.Primed) }
+}
+
+priv fn open_reel(ticket: u64, uri: str, move song: Vec<librespot.Song>) -> Reel needs { DeckWorld } fails { sound.Error } {
+    let file: Option<sound.File> = if uri.starts_with("file:") { .Some(sound.File.open(uri.replace("file:", ""))?) } else { .None }
+    for g in mut song { if g.position() != 0 { g.seek(0) } }
+    Reel { ticket, uri: uri.clone(), song, file: move file, decoder: vorbis.Decoder.new(), base: 0, over: false }
+}
+
+priv fn Deck.seek(mut d: Deck, ms: u64, ring: std.sync.Mutex<Ring>) needs { DeckWorld } {
+    if d.want is .Some(w) {
+        d.want = .Some(Wanted { from_ms: ms, ..w.clone() })
+        d.base = ms * 441 / 10
+        return
+    }
+    let taken = std.mem.replace(mut d.reel, .None)
+    if move taken is .Some(r) {
+        d.hush(ring)
+        // A song that is written ahead already is the one that is not heard yet; the person means the other, which is gone.
+        let frame = ms * 441 / 10
+        if r.song.len() > 0 {
+            let at = r.song[0].byte_at(ms)
+            if ms >= 400 && at > 65_536 && r.decoder.info() is .Some(_) {
+                r.song[0].seek(at - 65_536)
+                r.decoder.resync()
+            } else {
+                // Near the start, or its headers have not been read yet: from the start, passing over what comes before.
+                r.song[0].seek(0)
+                r.decoder = vorbis.Decoder.new()
+            }
+            if frame > 0 { r.decoder.skip_to(frame) }
+        }
+        let mended = std.mem.replace(mut r.file, .None)
+        if move mended is .Some(f) {
+            f.seek(std.num.min(frame, f.length())) ?? {}
+            r.put_file(move f)
+        }
+        r.over = false
+        d.base = frame
+        d.heard_ticket = r.ticket
+        d.since = 0
+        d.put_reel(move r)
+    }
+}
+
+@derive(Copy, Eq) priv enum Got { Some, Waiting, Over }
+priv struct Broken { why: str, passing: bool }
+
+/// Puts the reel's next samples into `block`.
+priv fn Reel.read(mut r: Reel, mut block: Vec<f32>, mut piece: Vec<u8>) -> Got needs { DeckWorld } fails { Broken } {
+    if r.over { return .Over }
+    let file = std.mem.replace(mut r.file, .None)
+    if move file is .Some(f) {
+        // Its room is kept from one time to the next.
+        block.reserve(4096 - std.num.min(block.len(), 4096))
+        while block.len() < 4096 { block.push(0.0) }
+        let got: Result<u64, sound.Error> = try f.read(mut block)
+        r.put_file(move f)
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    block.clear()
+                    r.over = true
+                    return .Over
+                }
+                block.truncate(n * 2)
+                return .Some
+            }
+            .Err(e) => fail Broken { why: "$e", passing: false }
+        }
+    }
+    if r.song.is_empty() { return .Over }
+    let out: Got = .Waiting
+    let bad: Option<Broken> = .None
+    loop {
+        let step = try { r.decoder.next(mut block)? } catch { e => {
+            bad = .Some(Broken { why: "This song is damaged ($e)", passing: false })
+            break
+        } }
+        match step {
+            .Started => if r.decoder.info() is .Some(i) && (i.rate != 44_100 || i.channels != 2) {
+                bad = .Some(Broken { why: "This song has a form that isn't played yet", passing: false })
+                break
+            }
+            .Frames(_) => if !block.is_empty() {
+                out = .Some
+                break
+            }
+            .NeedMore => {
+                let read = try { r.song[0].read(mut piece)? } catch { e => {
+                    bad = .Some(Broken { why: say_error(e), passing: e.is_passing() })
+                    break
+                } }
+                match read {
+                    .Bytes(n) => r.decoder.feed(piece[0..n])
+                    .Waiting => break
+                    .End => r.decoder.finish()
+                }
+            }
+            .End => {
+                r.over = true
+                out = .Over
+                break
+            }
+        }
+    }
+    if bad is .Some(b) { fail Broken { why: b.why.clone(), passing: b.passing } }
+    out
+}
+
+/// What makes this song as loud as the others, from what Spotify measured of it, and never so much that it clips.
+priv fn Reel.gain(r: Reel) -> f32 {
+    if r.song.is_empty() { return 1.0 }
+    let g = r.song[0].gain
+    let k = std.f32.pow(10.0, std.f32.clamp(g.track_db, -24.0, 12.0) / 20.0)
+    if g.track_peak > 0.01 { std.f32.min(k, 1.0 / g.track_peak) } else { std.f32.min(k, 1.0) }
+}
+
+/// Fills the speaker as far as it goes, over the end of one song into the next.
+pub fn Deck.fill(mut d: Deck, ring: std.sync.Mutex<Ring>, errands: std.sync.Channel<ToLibrary>, told: std.sync.Channel<Told>) needs { DeckWorld } {
+    // Enough for the speaker's room, and an end to it should a song be made of nothing.
+    for _ in 0u64..64 {
+        if d.sent < d.block.len() {
+            let took: u64 = if d.speaker is .Some(s) { s.write(d.block[d.sent..d.block.len()]) } else { return }
+            if took > 0 { ring.with { mut r => r.add(d.block[d.sent..d.sent + took * 2]) } }
+            d.sent += took * 2
+            d.written += took
+            if d.sent < d.block.len() { return }
+        }
+        d.block.clear()
+        d.sent = 0
+        let taken = std.mem.replace(mut d.reel, .None)
+        if move taken is .Some(r) {
+            d.gain = r.gain()
+            let got: Result<Got, Broken> = try r.read(mut d.block, mut d.piece)
+            match got {
+                .Ok(.Some) => {
+                    d.put_reel(move r)
+                    if d.gain != 1.0 { for x in mut d.block { x *= d.gain } }
+                    d.eq.process(mut d.block.items.slice_mut(0, d.block.len()))
+                }
+                .Ok(.Waiting) => {
+                    d.put_reel(move r)
+                    return
+                }
+                .Ok(.Over) => {
+                    if !d.follow(move r, told) { return }
+                }
+                .Err(b) => {
+                    let ticket = r.ticket
+                    let Reel { song, file, uri, .. } = move r
+                    if move file is .Some(f) { sound.File.close(move f) }
+                    if (try song.pop()).ok() is .Some(x) {
+                        if b.passing && x.position() > 0 {
+                            // It goes on from here when the network is back.
+                            let ms = d.place()
+                            d.want = .Some(Wanted { ticket, uri: uri.clone(), from_ms: ms, paused: false, since: 0 })
+                            d.asked.push(uri.clone())
+                            let _ = errands.try_send(.Errand(.Renew { uri, song: x }))
+                            return
+                        }
+                        x.close()
+                    }
+                    let _ = told.try_send(.Failed { ticket, why: b.why.clone(), passing: b.passing, refused: .No })
+                    return
+                }
+            }
+        } else { return }
+    }
+}
+
+/// The reel is at its end: threads the next one behind it if it is here. Answers whether there is more to write.
+priv fn Deck.follow(mut d: Deck, move old: Reel, told: std.sync.Channel<Told>) -> bool needs { DeckWorld } {
+    if d.follows is .None && d.next is .Some((ticket, uri)) {
+        let song = d.unpark(uri)
+        if uri == old.uri && song.is_empty() { song = std.mem.replace(mut old.song, []) }
+        if !song.is_empty() || uri.starts_with("file:") {
+            let made = try { Option.Some(open_reel(ticket, uri, move song)?) } catch { e => {
+                let _ = told.try_send(.Failed { ticket, why: "$e", passing: false, refused: .No })
+                .None
+            } }
+            if move made is .Some(r) {
+                Reel.close(move old)
+                d.put_reel(move r)
+                d.tend_at = 0
+                d.follows = .Some((d.written, ticket))
+                d.next = .None
+                return true
+            }
+        }
+    }
+    if !d.done && d.speaker is .Some(s) {
+        d.done = true
+        s.finish()
+    }
+    d.put_reel(move old)
+    false
+}
+
+/// The place of the song that is heard, in ms.
+pub fn Deck.place(d: Deck) -> u64 needs { sound.Mac } {
+    let heard = if d.speaker is .Some(s) { s.heard() } else { 0 }
+    (d.base + (if heard > d.began { heard - d.began } else { 0 })) * 10 / 441
+}
+
+/// One look at everything: fills, starts, notices ends. Answers how things stand.
+pub fn Deck.turn(mut d: Deck, ring: std.sync.Mutex<Ring>, errands: std.sync.Channel<ToLibrary>, told: std.sync.Channel<Told>) -> Now needs { DeckWorld } {
+    d.fill(ring, errands, told)
+    let heard: u64 = 0
+    let queued: u64 = 0
+    let gone = false
+    let error: i32 = 0
+    if d.speaker is .Some(s) {
+        if !d.started && d.playing && (d.written > 4_410 || d.done) && d.want is .None {
+            s.resume()
+            d.opening = std.sys.Clock.now()
+            librespot.Journal.note("+ the speaker is told to start")
+            d.started = true
+            d.thin = false
+            if d.since > 0 {
+                d.took_ms = (std.sys.Clock.now() - d.since) / 1_000_000
+                d.since = 0
+            }
+            let _ = told.try_send(.Started { ticket: d.heard_ticket, ms: d.took_ms })
+        }
+        let st = s.state()
+        heard = st.heard
+        queued = st.queued
+        gone = st.unplugged
+        error = st.error
+    }
+    // Taken, but it never asks for a sound: a Bluetooth speaker that went to sleep may need some seconds.
+    if d.opening > 0 && heard == 0 && !gone && error == 0 && d.playing && std.sys.Clock.now() - d.opening > SPEAKER_MOST {
+        librespot.Journal.note("+ the speaker does not start")
+        d.playing = false
+        d.opening = 0
+        let _ = told.try_send(.Failed { ticket: d.heard_ticket, why: "The Mac's sound output doesn't start", passing: true, refused: .No })
+    }
+    if d.opening > 0 && heard > 0 {
+        let by = std.sys.Clock.now() - heard * 1_000_000 / 441 * 10
+        d.speaker_ms = if by > d.opening { (by - d.opening) / 1_000_000 } else { 0 }
+        d.opening = 0
+    }
+    if (gone || error != 0) && d.playing && d.started {
+        d.playing = false
+        let _ = told.try_send(if gone { .Unplugged } else { .Failed { ticket: d.heard_ticket, why: "The Mac has no speaker to play on (error $error)", passing: true, refused: .No } })
+    }
+    if d.follows is .Some((at, ticket)) && heard >= at {
+        d.follows = .None
+        d.began = at
+        d.base = 0
+        d.heard_ticket = ticket
+        let _ = told.try_send(.Followed(ticket))
+    }
+    if d.done && d.playing && d.started && heard >= d.written {
+        d.playing = false
+        d.done = false
+        let _ = told.try_send(.Ended(d.heard_ticket))
+    }
+    // Dry although there is more: the network is slower than the song.
+    let thin = d.started && d.playing && !d.done && queued == 0
+    if thin != d.thin {
+        d.thin = thin
+        let _ = told.try_send(.Thin(thin))
+    }
+    d.tend()
+    Now { ticket: d.heard_ticket, ms: (d.base + (if heard > d.began { heard - d.began } else { 0 })) * 10 / 441, playing: d.playing && d.started, heard, turn: d.turn, nth: d.nth, speaker_ms: d.speaker_ms, at_ns: std.sys.Clock.now() }
+}
+
+/// How long the player may sleep: the speaker holds a fifth of a second, and a third of that keeps it far from dry.
+pub fn Deck.nap(d: Deck) -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    let tend = std.num.min(d.tend_at, d.tend_next_at)
+    std.num.min(d.rest(), if tend > t { tend - t } else { 1_000_000 })
+}
+
+priv fn Deck.rest(d: Deck) -> u64 {
+    // A speaker that has all it can hold needs nothing until it plays.
+    if !d.playing { return if d.reel is .Some(_) && !d.started && d.sent == d.block.len() && !d.done { 50_000_000 } else { 3_600_000_000_000 } }
+    if d.started { 60_000_000 } else if d.reel is .Some(_) { 3_000_000 } else { 200_000_000 }
+}
+
+/// Without a device: takes the samples that would have sounded by now, and keeps the last of them.
+pub fn Deck.pull(mut d: Deck, frames: u64) needs { sound.Mac } {
+    if d.speaker is .Some(s) {
+        let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+        s.pull(mut out, 0)
+        d.pulled = out
+    }
+}
+
+/// The thread. It ends when it is told to.
+pub fn play_on(silent: bool, inbox: std.sync.Channel<ToPlayer>, errands: std.sync.Channel<ToLibrary>, told: std.sync.Channel<Told>, now: std.sync.Mutex<Now>, ring: std.sync.Mutex<Ring>, wake: () -> ()) needs { DeckWorld } {
+    let d = Deck.new(silent)
+    defer Deck.close(move d)
+    let clock = std.sys.Clock.now()
+    loop {
+        let m = inbox.recv_timeout(d.nap())
+        if m is .Err(.Closed) { return }
+        let got = std.Result.ok(move m)
+        while move got is .Some(x) {
+            if !d.take(move x, ring, errands, told) { return }
+            got = std.Result.ok(inbox.try_recv())
+        }
+        if silent {
+            let t = std.sys.Clock.now()
+            let n = (t - clock) * 441 / 10_000_000
+            if n > 0 {
+                clock += n * 10_000_000 / 441
+                d.pull(std.num.min(n, 8820))
+            }
+        }
+        let had = told.len()
+        let n = d.turn(ring, errands, told)
+        now.with { mut x => if !x.solo { x = n } }
+        if told.len() > had { wake() }
+    }
+}
+
+/// An error in the window's words.
+pub fn say_error(e: librespot.Error) -> str {
+    match e {
+        .SignedOut => "You are signed out of Spotify"
+        .Refused { why } => if why.contains("not valid any more") { "Spotify wants you to sign in again" } else { "${std.text.upper(why[0..why.floor_char_boundary(1)])}${why[why.floor_char_boundary(1)..why.len()]}" }
+        .NeedsPremium => "Playing needs Spotify Premium, and this account doesn't have it"
+        .Network { .. } => "No connection to Spotify"
+        .Busy { seconds } => "Spotify asks for a pause of $seconds seconds"
+        .NotAvailable { what, .. } => "$what isn't available to you"
+        .KeyRefused => "Spotify wouldn't open this song just now. Try again in a few minutes"
+        .Changed { what } => "$what was changed elsewhere meanwhile"
+        .NotFound { what } => "Spotify doesn't have $what"
+        _ => e.message()
+    }
+}

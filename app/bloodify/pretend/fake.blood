@@ -1,0 +1,87 @@
+/// Bloodify without a window or a sound, for proofs from the command line:
+/// `bloodify.fake.main HOME SCENE MS [PICTURE]`. With `FAKE_PORT` and `FAKE_KEY` it talks to the pretended Spotify of
+/// `librespot/fake`; without them it has the made-up library.
+namespace bloodify
+
+/// The sign-in kept in a file: a test touches no Keychain.
+pub layer VaultFile(move path: str): librespot.Vault needs { std.sys.Fs } {
+    fn load() -> Option<Vec<u8>> fails { librespot.Error } { (try std.sys.Fs.read(path)).ok() }
+    fn save(secret: [u8]) fails { librespot.Error } { std.sys.Fs.write_atomic(path, secret) ?? {} }
+    fn erase() fails { librespot.Error } { std.sys.Fs.remove(path) ?? {} }
+}
+
+pub fn scene(name: str) -> Vec<(u64, Msg)> {
+    match name {
+        // 5,000 rows go by at 75 a second, for eight seconds.
+        "liked" => [(1000, .Go(.List(LIKED)))]
+        "scroll" => {
+            let out: Vec<(u64, Msg)> = [(1000, .Go(.List(LIKED)))]
+            for i in 0u64..480 { out.push((1500 + i * 16667 / 1000, .Scroll(67.0))) }
+            out
+        }
+        "stage" => [(600, .Stage(true))]
+        "words" => [(600, .Stage(true)), (700, .StageWords)]
+        // Plays the liked songs of the pretended Spotify.
+        "play" => [(2500, .PlayList { uri: LIKED, mixed: false })]
+        "next" => [(2500, .PlayList { uri: LIKED, mixed: false }), (4500, .Next), (6000, .Next)]
+        "seek" => [(2500, .PlayList { uri: LIKED, mixed: false }), (4500, .Seek(0.93))]
+        "signin" => [(500, .SignIn)]
+        "find" => [(2500, .Go(.Search)), (2600, .Query("two")), (2650, .Query("two words"))]
+        "make" => [(2500, .NewListOf([0, 1])), (2600, .DialogText("Made here")), (2700, .DialogOk), (6000, .Undo)]
+        "playstage" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Stage(true))]
+        "look1" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Stage(true)), (3100, .NextLook(true))]
+        "look2" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Stage(true)), (3100, .NextLook(true)), (3200, .NextLook(true))]
+        "look3" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Stage(true)), (3100, .NextLook(true)), (3200, .NextLook(true)), (3300, .NextLook(true))]
+        "pin" => [(2500, .RightClick { on: .Side(4), x: 1.0, y: 1.0 }), (2600, .Act(.Pin))]
+        "unpin" => [(2500, .RightClick { on: .Side(4), x: 1.0, y: 1.0 }), (2600, .Act(.Pin)), (4500, .Undo)]
+        // The big one goes before the first.
+        "arrange" => [(2400, .SideBy(.Custom)), (2500, .Press { on: .Side(5), x: 100.0, y: 454.0, clicks: 1, mods: ui.Mods {} }), (2600, .DragTo { x: 104.0, y: 337.0 }), (2700, .LetGo { x: 104.0, y: 337.0 })]
+        "arrangeundo" => [(2400, .SideBy(.Custom)), (2500, .Press { on: .Side(5), x: 100.0, y: 454.0, clicks: 1, mods: ui.Mods {} }), (2600, .DragTo { x: 104.0, y: 337.0 }), (2700, .LetGo { x: 104.0, y: 337.0 }), (4500, .Undo)]
+        "show" => [(2500, .Open(.Side(8)))]
+        // Far on, then back to near the start: what was heard is loaded again.
+        "backagain" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3500, .Seek(0.8)), (5500, .Seek(0.1))]
+        "again" => [(2300, .Repeat), (2310, .Repeat), (2500, .PlayList { uri: LIKED, mixed: false }), (3500, .Seek(0.96))]
+        "stageoff" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Stage(true)), (6500, .Stage(false))]
+        "settings" => [(2500, .PlayList { uri: LIKED, mixed: false }), (9000, .Go(.Settings))]
+        "clear" => [(2500, .PlayList { uri: LIKED, mixed: false }), (9000, .Go(.Settings)), (9500, .ClearSongs)]
+        // Heard, then another, then the first again.
+        "return" => [(2500, .PlayList { uri: LIKED, mixed: false }), (12000, .Next), (16000, .Previous), (16500, .Previous)]
+        // For a network that goes at 12.5 s: to the next song, and back.
+        "goneback" => [(2500, .PlayList { uri: LIKED, mixed: false }), (30_000, .Next), (38_000, .Previous), (38_300, .Previous)]
+        "pause" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3500, .Toggle)]
+        "end" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3500, .Seek(0.97))]
+        "big" => [(2500, .Open(.Side(4)))]
+        "artist" => [(2500, .Open(.Side(6)))]
+        "album" => [(2500, .Open(.Side(5)))]
+        "lyrics" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Next), (3200, .Show(.Lyrics)), (3500, .Seek(0.05))]
+        "radio" => [(2500, .PlayList { uri: LIKED, mixed: false }), (3000, .Act(.Radio))]
+        "bigplay" => [(2500, .Open(.Side(4))), (5500, .Open(.Row(9000))), (6500, .Scroll(486000.0)), (7000, .Pick([9001, 9003])), (7100, .Delete), (8000, .Undo)]
+        "mine" => [(2500, .Open(.Side(3))), (4000, .Pick([1, 2])), (4100, .Delete), (6000, .Undo)]
+        _ => []
+    }
+}
+
+namespace bloodify.fake
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, bloodify.MacAny, bloodify.MacWindow, std.tasks.PoolTasks, sound.Mac, librespot.MacCalls, soloist.Mac, librespot.Web.Mac } {
+        let a = std.os.args()
+        if a.len() < 3 { return 2 }
+        let port = std.num.parse_u64(std.sys.Env.var("FAKE_PORT") ?? "") ?? 0
+        let key = std.sys.Env.var("FAKE_KEY") ?? ""
+        let mode = bloodify.Mode { quiet: true, home: a[0].clone(), pretend: port == 0, script: bloodify.scene(a[1]), until_ms: std.num.parse_u64(a[2]) ?? 3000, shot: if a.len() > 3 { a[3].clone() } else { "" } }
+        mode.hidden = std.sys.Env.var("HIDDEN") is .Some(_)
+        if std.sys.Env.var("BIG") is .Some(_) {
+            // As large as 2560 x 1440 pixels, on a headless window with two of them to a point.
+            mode.w = 1280.0
+            mode.h = 720.0
+        }
+        mode.from_ms = std.num.parse_u64(std.sys.Env.var("FROM") ?? "") ?? 0
+        if port != 0 { mode.config = librespot.Config { access_point_key: key } }
+        if std.os.target() is .MacOs {
+            provide { visuals.metal.Mtl, librespot.Web.Local(port), librespot.Disk.Mac("${a[0]}/cache/songs", bloodify.KEEP_SONGS), bloodify.VaultFile("${a[0]}/vault"), librespot.Journal.Stderr(std.sys.Env.var("LOUD") is .Some(_)) } { bloodify.run_app(mode, { _ms, _s => true }) }
+        } else {
+            provide { librespot.Web.Linux, librespot.Web.Local(port), librespot.Disk.Linux("${a[0]}/cache/songs", bloodify.KEEP_SONGS), bloodify.VaultFile("${a[0]}/vault"), librespot.Journal.Stderr(std.sys.Env.var("LOUD") is .Some(_)) } { bloodify.run_app_linux(mode, { _ms, _s => true }) }
+        }
+    }
+}

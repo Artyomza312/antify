@@ -1,0 +1,10 @@
+/// `visuals.page`: visuals as WebAssembly, for the page in `site/`.
+Package {
+    name: "visuals.page"
+    deps: [
+        Dep { name: "visuals" }
+        Dep { name: "shader", source: .Blood }
+    ]
+    caps: []
+    ffi: Ffi { symbols: ["vis_*"] }
+}

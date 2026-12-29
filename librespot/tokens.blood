@@ -1,0 +1,290 @@
+/// The two tokens every request to Spotify's web servers carries, and that request.
+namespace librespot
+
+/// Hash puzzles with more zero bits than this would take minutes; Spotify sets about 16.
+priv const PUZZLE_MOST: u64 = 60_000_000
+
+priv const CLIENT_TOKEN_AT: str = "https://clienttoken.spotify.com/v1/clienttoken"
+priv const LOGIN5_AT: str = "https://login5.spotify.com/v3/login"
+
+priv fn token_post(url: str, client: str, body: Vec<u8>) -> Request {
+    // macOS would call the body a web form if we did not name it.
+    let headers: Vec<(str, str)> = [("Accept", "application/x-protobuf"), ("Content-Type", "application/x-protobuf"), ("User-Agent", USER_AGENT)]
+    if !client.is_empty() { headers.push(("Client-Token", client.clone())) }
+    Request { method: "POST", url: url.clone(), headers, body: body.clone() }
+}
+
+/// While something else is waited for: brings the tokens on their way, one behind the other, when they will be needed.
+priv fn tokens_ahead(mut s: Session) needs { World } {
+    if !s.hurry { return }
+    let now = std.sys.Clock.now()
+    if token_text(s.access_token, now) is .Some(_) {
+        s.hurry = false
+        return
+    }
+    if s.login_early != 0 { return }
+    let known = token_text(s.client_token, now) is .Some(_)
+    if !known && s.client_early == 0 {
+        s.client_early = Web.start(token_post(CLIENT_TOKEN_AT, "", client_token_request(s.device, Web.os_version())))
+        return
+    }
+    // The second one carries the first, and the credential we keep.
+    if (!known && Web.going(s.client_early) is .Running) || s.credential.form == 3 { return }
+    let client = try { client_token(mut s)? } catch { e => {
+        Journal.note(e.message())
+        s.hurry = false
+        return
+    } }
+    s.login_early = Web.start(token_post(LOGIN5_AT, client, login5_request(s.credential, s.device, [], [])))
+}
+
+priv fn token_text(t: Option<Token>, now: u64) -> Option<str> {
+    if t is .Some(k) {
+        if now < k.until { return .Some(k.text.expose().to_owned()) }
+    }
+    .None
+}
+
+/// When a token of `lasts` seconds should be fetched again.
+priv fn token_end(now: u64, lasts: u64) -> u64 { now + (if lasts > 30 { lasts - 20 } else { lasts / 2 }) * SECOND }
+
+priv fn client_token(mut s: Session) -> str needs { World } fails { Error } {
+    if token_text(s.client_token, std.sys.Clock.now()) is .Some(t) { return t }
+    let under_way = std.mem.replace(mut s.client_early, 0)
+    let (text, lasts) = new_client_token(s.device, under_way)?
+    step(s, "client token")
+    s.client_token = .Some(Token { text: std.Redacted.new(text.clone()), until: token_end(std.sys.Clock.now(), lasts) })
+    text
+}
+
+/// A token that says which program asks, and for how many seconds it is good. It needs no sign-in.
+/// `under_way` is the first request for it if that was sent already, else 0.
+priv fn new_client_token(device: str, under_way: u64 = 0) -> (str, u64) needs { Web, Journal } fails { Error } {
+    let doing = "fetching a client token"
+    let body = client_token_request(device, Web.os_version())
+    for turn in 0u64..4 {
+        let h = if turn == 0 && under_way != 0 { under_way } else { Web.start(token_post(CLIENT_TOKEN_AT, "", body)) }
+        if h == 0 { fail .Garbled { doing, why: "an address that can not be read" } }
+        let r = fetch_end(h, "POST $CLIENT_TOKEN_AT", doing)?
+        if r.status != 200 { fail .Http { doing, status: r.status } }
+        let a = read_client_token(r.body)?
+        if !a.token.is_empty() {
+            return (a.token.clone(), a.lasts)
+        }
+        let .Some(p) = a.puzzle else { fail .Garbled { doing, why: "neither a token nor a puzzle we know" } }
+        Journal.note("solving a puzzle of ${p.bits} bits for the client token")
+        let .Some(x) = solve_hashcash([], p.prefix, p.bits, PUZZLE_MOST) else { fail .Garbled { doing, why: "a puzzle that is too hard" } }
+        body = client_token_answer(a.state, std.enc.hex_str_in(x, .Upper))
+    }
+    fail .Garbled { doing, why: "it set puzzle after puzzle" }
+}
+
+priv fn access_token(mut s: Session) -> str needs { World } fails { Error } {
+    let doing = "fetching an access token"
+    if token_text(s.access_token, std.sys.Clock.now()) is .Some(t) { return t }
+    let client = client_token(mut s)?
+    let body = login5_request(s.credential, s.device, [], [])
+    let under_way = std.mem.replace(mut s.login_early, 0)
+    for turn in 0u64..4 {
+        let h = if turn == 0 && under_way != 0 { under_way } else { Web.start(token_post(LOGIN5_AT, client, body)) }
+        if h == 0 { fail .Garbled { doing, why: "an address that can not be read" } }
+        let r = fetch_end(h, "POST $LOGIN5_AT", doing)?
+        if r.status != 200 { fail .Http { doing, status: r.status } }
+        let a = read_login5(r.body)?
+        if !a.token.is_empty() {
+            s.access_token = .Some(Token { text: std.Redacted.new(a.token.clone()), until: token_end(std.sys.Clock.now(), a.lasts) })
+            step(s, "access token")
+            return a.token.clone()
+        }
+        if a.error is .Some(code) {
+            Journal.note("the token server answered with error $code")
+            // 4 is a timeout, 6 too many attempts, 8 "try again later".
+            if code == 4 || code == 6 || code == 8 {
+                std.sys.Clock.sleep(std.time.seconds(3))
+                continue
+            }
+            if code == 1 { fail refusal(12) }
+            fail .Refused { why: "the token server answered with error $code" }
+        }
+        if a.code { fail .Refused { why: "it wants a code sent to the account's phone, which we can not do" } }
+        if a.puzzles.is_empty() { fail .Garbled { doing, why: "neither a token nor a puzzle we know" } }
+        let solved: Vec<(Vec<u8>, u64)> = []
+        for p in a.puzzles {
+            Journal.note("solving a puzzle of ${p.bits} bits for the access token")
+            let start = std.sys.Clock.now()
+            let .Some(x) = solve_hashcash(a.context, p.prefix, p.bits, PUZZLE_MOST) else { fail .Garbled { doing, why: "a puzzle that is too hard" } }
+            solved.push((owned(x), std.sys.Clock.now() - start))
+        }
+        body = login5_request(s.credential, s.device, a.context, solved)
+    }
+    fail .Garbled { doing, why: "it set puzzle after puzzle" }
+}
+
+/// A request to Spotify's own web servers ("spclient").
+priv struct Ask {
+    priv method: str = "GET"
+    /// From the first slash on.
+    priv path: str
+    priv accept: str = ""
+    priv kind: str = ""
+    priv body: Vec<u8> = []
+    priv headers: Vec<(str, str)> = []
+    /// Whether the usual extras go with it: product, country and a number against caches.
+    priv extras: bool = true
+    priv doing: str
+}
+
+/// The answer to a question that changes something. `Unsure` means it may have gone through all the same: the
+/// connection broke, or Spotify stumbled. Then look before asking again. A failure means it surely did not.
+priv enum Told { Done(Vec<u8>), Unsure(Error) }
+
+/// What headers and address a question gets now, with both tokens.
+priv fn dress(mut s: Session, a: Ask) -> Request needs { World } fails { Error } {
+    settle(mut s)?
+    if s.servers.is_empty() { find_servers(mut s) }
+    let url = "https://${s.servers[0]}${a.path}"
+    if a.extras {
+        url.push(if url.contains("?") { "&" } else { "?" })
+        let salt = std.bytes.load_u32_be(random(4)?, 0)
+        url.push("product=0&country=${s.account.country}&salt=$salt")
+    }
+    let headers: Vec<(str, str)> = [("User-Agent", USER_AGENT)]
+    if !a.accept.is_empty() { headers.push(("Accept", a.accept.clone())) }
+    if !a.kind.is_empty() { headers.push(("Content-Type", a.kind.clone())) }
+    for h in both_tokens(mut s)? { headers.push(h.clone()) }
+    for h in a.headers { headers.push(h.clone()) }
+    Request { method: a.method.clone(), url, headers, body: a.body.clone() }
+}
+
+priv fn both_tokens(mut s: Session) -> Vec<(str, str)> needs { World } fails { Error } {
+    let token = access_token(mut s)?
+    let out: Vec<(str, str)> = [("Authorization", "Bearer $token")]
+    // It is said to work without one, too.
+    let client = client_token(mut s) ?? ""
+    if !client.is_empty() { out.push(("Client-Token", client)) }
+    out
+}
+
+/// Until when to rest after "too many requests". Waits out a short rest; a long one is an `Error.Busy`.
+priv fn rest_or_fail(until: u64) needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if until <= now { return }
+    let left = (until - now + SECOND - 1) / SECOND
+    if left > 5 { fail .Busy { seconds: left } }
+    std.sys.Clock.sleep(std.time.nanos(until - now))
+}
+
+/// Asks, with both tokens, over several servers when one does not answer. The body of a good answer.
+/// Only for questions that may be asked twice.
+priv fn ask(mut s: Session, a: Ask) -> Vec<u8> needs { World } fails { Error } {
+    let last: Error = .Network { doing: a.doing.clone(), why: "nobody answered" }
+    let renewed = false
+    for turn in 0u64..6 {
+        if turn > 0 { Journal.note("once more: ${last.message()}") }
+        rest_or_fail(s.client_calm)?
+        let got: Result<Response, Error> = try { fetch(dress(mut s, a)?, a.doing)? }
+        match got {
+            .Err(e) => {
+                last = e.clone()
+                if !e.is_passing() { fail last }
+            },
+            .Ok(r) => {
+                if r.status >= 200 && r.status < 300 { return r.body.clone() }
+                last = .Http { doing: a.doing.clone(), status: r.status }
+                if r.status == 401 && !renewed {
+                    renewed = true
+                    forget_tokens(mut s)
+                    continue
+                }
+                if r.status == 429 {
+                    s.client_calm = std.sys.Clock.now() + std.num.max(r.retry_after, 1) * SECOND
+                    continue
+                }
+                if !last.is_passing() { fail last }
+            },
+        }
+        // This server has had its chance twice; take the next.
+        if turn % 2 == 1 { next_server(mut s) }
+        std.sys.Clock.sleep(std.time.millis(200 * (turn + 1).to_i64()))
+    }
+    fail last
+}
+
+priv fn forget_tokens(mut s: Session) {
+    s.access_token = .None
+    s.client_token = .None
+}
+
+priv fn next_server(mut s: Session) {
+    if !s.servers.is_empty() { s.servers = s.servers.slice(1, s.servers.len()) }
+}
+
+/// Several questions at once, six on their way at a time; the answers in the order of the questions.
+/// Only for questions that may be asked twice: one that fails is asked again by itself.
+priv fn ask_many(mut s: Session, all: Vec<Ask>) -> Vec<Vec<u8>> needs { World } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..all.len() { out.push([]) }
+    if all.len() == 1 {
+        out[0] = ask(mut s, all[0])?
+        return out
+    }
+    rest_or_fail(s.client_calm)?
+    let running: Vec<(u64, u64)> = []
+    let again: Vec<u64> = []
+    let next: u64 = 0
+    try {
+        while next < all.len() || !running.is_empty() {
+            while next < all.len() && running.len() < 6 {
+                let h = Web.start(dress(mut s, all[next])?)
+                if h == 0 { again.push(next) } else { running.push((next, h)) }
+                next += 1
+            }
+            if running.is_empty() { continue }
+            let (which, h) = running[0]
+            while Web.going(h) is .Running { Web.wait(h, 1000) }
+            let status = Web.status(h)
+            let body: Vec<u8> = []
+            while Web.take(h, mut body, std.u64.MAX) > 0 {}
+            let whole = Web.going(h) is .Done
+            Web.drop(h)
+            running = running.slice(1, running.len())
+            if whole && status >= 200 && status < 300 { out[which] = move body } else { again.push(which) }
+        }
+    } catch { e => {
+        for r in running { Web.drop(r.1) }
+        fail e
+    } }
+    Journal.note("${all.len()} questions at once while ${if all.is_empty() { "" } else { all[0].doing.clone() }}, ${again.len()} of them again")
+    for i in again { out[i] = ask(mut s, all[i])? }
+    out
+}
+
+/// Tells Spotify to change something, and never twice unless it surely was not done.
+priv fn tell(mut s: Session, a: Ask) -> Told needs { World } fails { Error } {
+    let renewed = false
+    for _ in 0u64..4 {
+        rest_or_fail(s.client_calm)?
+        let r = dress(mut s, a)?
+        let got: Result<Response, Error> = try fetch(r, a.doing)
+        match got {
+            .Err(e) => return .Unsure(e.clone()),
+            .Ok(r) => {
+                if r.status >= 200 && r.status < 300 { return .Done(r.body.clone()) }
+                if r.status == 401 && !renewed {
+                    renewed = true
+                    forget_tokens(mut s)
+                    continue
+                }
+                // It was turned away at the door, so asking again is safe.
+                if r.status == 429 {
+                    s.client_calm = std.sys.Clock.now() + std.num.max(r.retry_after, 1) * SECOND
+                    continue
+                }
+                let e: Error = .Http { doing: a.doing.clone(), status: r.status }
+                if r.status >= 500 || r.status == 408 { return .Unsure(e) }
+                fail e
+            },
+        }
+    }
+    fail .Busy { seconds: 5 }
+}

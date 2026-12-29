@@ -1,0 +1,458 @@
+/// Changing playlists and the library's list of them. Every change is sent for the state of the list that we know.
+/// When someone changed it meanwhile, the list is read again, the same rows are looked up in it, and the change is
+/// made once more; when that can not be told, it fails with `Changed` and the caller's list is the new one.
+/// A change whose answer got lost is never sent again before a look at the list.
+namespace librespot
+
+/// Takes back a change: give it to `Session.undo`, which answers what does the change again.
+pub enum Undo {
+    Nothing
+    Save(Vec<Row>)
+    Unsave(Vec<Row>)
+    /// Rows to take out of a list; `.None` is the library's list of playlists.
+    Take { list: Option<Uri>, rows: Vec<Row> }
+    Put { list: Option<Uri>, runs: Vec<Run> }
+    Reorder { list: Uri, runs: Vec<Run> }
+    /// What was there before; `.None` was not changed and stays as it is.
+    Words { list: Uri, name: Option<str>, about: Option<str> }
+    /// Whether others may open it, and whether it shows on the profile.
+    Public { list: Uri, on: bool, shown: bool }
+    /// Rows of the library's list that moved.
+    Arrange { runs: Vec<Run> }
+    Pinned { what: str, on: bool }
+    FolderName { folder: str, name: str }
+    All(Vec<Undo>)
+}
+
+/// Rows that stood together, and where.
+pub struct Run { priv rows: Vec<Row>, priv place: Place }
+
+priv const DOING_EDIT: str = "changing the list"
+/// More rows than this go in several changes.
+priv const ADD_MOST: u64 = 500
+
+priv fn list_path(s: Session, list: Option<Uri>) -> str {
+    if list is .Some(u) { "/playlist/v2/playlist/${u.id.text()}" } else { root_path(s) }
+}
+
+priv fn read_whole(mut s: Session, list: Option<Uri>) -> Playlist needs { World } fails { Error } {
+    if list is .Some(u) { return s.whole_playlist(u)? }
+    let (all, _) = root_list(mut s)?
+    all
+}
+
+/// Makes `plan` true, by one of the two ways.
+priv fn change(mut s: Session, list: Option<Uri>, mut p: Playlist, plan: Plan, client_first: bool = true) needs { World } fails { Error } {
+    let last: Error = .NoApp
+    for way in ways(s, client_first) {
+        try {
+            change_by(mut s, way, list, mut p, plan)?
+            return
+        } catch { e => {
+            // The second way has no word for some changes; then what the first one said counts.
+            if e is .NoApp && way is .WebApi && !(last is .NoApp) { fail last }
+            last = e.clone()
+            if e is .Http { status: 403, .. } { last = .Refused { why: "this account may not change that list" } }
+            if e is .Http { status: 404, .. } { last = .NotFound { what: "that playlist" } }
+            if !e.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn change_by(mut s: Session, way: Route, list: Option<Uri>, mut p: Playlist, plan: Plan) needs { World } fails { Error } {
+    let last: Error = .Changed { what: "The list" }
+    for turn in 0u64..5 {
+        let .Some(next) = shape(p.rows, plan) else { fail .Changed { what: "The list" } }
+        if next.ops.is_empty() { return }
+        let before = p.rows.clone()
+        let told: Result<Told, Error> = if way is .WebApi { try web_change(mut s, list, p, plan, next.rows) } else { try client_change(mut s, list, p, next) }
+        match told {
+            .Ok(.Done(state)) => {
+                p.rows = next.rows.clone()
+                if next.counted { p.total = p.rows.len() }
+                if state.is_empty() { p = read_whole(mut s, list)? } else { p.revision = state.clone() }
+                return
+            },
+            .Ok(.Unsure(e)) => {
+                Journal.note("it may or may not have gone through (${e.message()}); looking")
+                last = e.clone()
+                std.sys.Clock.sleep(std.time.millis(300 * (turn + 1).to_i64()))
+                p = try { read_whole(mut s, list)? } catch { x => {
+                    Journal.note(x.message())
+                    fail .Unsure { doing: DOING_EDIT }
+                } }
+                if is_done(before, p.rows, plan) {
+                    Journal.note("it had gone through")
+                    return
+                }
+            },
+            .Err(e) => {
+                if !(e is .Http { status: 409, .. }) { fail e.clone() }
+                Journal.note("the list was changed meanwhile; reading it and trying once more")
+                last = .Changed { what: "The list" }
+                p = read_whole(mut s, list)?
+            },
+        }
+    }
+    fail last
+}
+
+/// The new revision when Spotify says it, else nothing.
+priv fn client_change(mut s: Session, list: Option<Uri>, p: Playlist, next: Shape) -> Told needs { World } fails { Error } {
+    let revision: Vec<u8> = if next.based { p.revision.clone() } else { [] }
+    let body = changes_message(revision, next.ops, s.account.user, std.time.wall_ns() / 1_000_000)
+    let kind = "application/x-protobuf"
+    match tell(mut s, Ask { method: "POST", path: "${list_path(s, list)}/changes", accept: kind.clone(), kind: kind.clone(), body, doing: DOING_EDIT })? {
+        .Unsure(e) => .Unsure(e.clone()),
+        .Done(answer) => {
+            let q = read_list(p.uri, answer) ?? Playlist { uri: p.uri }
+            // Another length than we think means that someone else's change came in between: then look.
+            if next.counted && q.total > 0 && q.total != next.rows.len() { return .Done([]) }
+            .Done(q.revision.clone())
+        },
+    }
+}
+
+/// Makes sure that all rows are there, since changes speak of places in the whole list.
+priv fn complete(mut s: Session, mut p: Playlist) needs { World } fails { Error } {
+    if p.from != 0 || p.rows.len() != p.total || p.revision.is_empty() { p = s.whole_playlist(p.uri)? }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Puts `songs` (addresses, of local files too) before row `at`, or at the end. `p` becomes the list as it is then.
+pub fn Session.add(mut s: Session, mut p: Playlist, songs: Vec<str>, at: Option<u64> = .None) -> Undo needs { World } fails { Error } {
+    if songs.is_empty() { return .Nothing }
+    complete(mut s, mut p)?
+    let added: Vec<Row> = []
+    let place = place_at(p.rows, at ?? p.rows.len(), [])
+    let from: u64 = 0
+    let stamp = now_ms()
+    while from < songs.len() {
+        let to = std.num.min(from + ADD_MOST, songs.len())
+        // Each has a millisecond of its own, by which it is found again.
+        let rows = [Row { uri: songs[i].clone(), added_by: s.account.user.clone(), added_ms: stamp + i.to_i64() } for i in from..to]
+        try {
+            change(mut s, .Some(p.uri), mut p, .Add { rows: rows.clone(), place: place.clone() })?
+        } catch { e => {
+            if added.is_empty() { fail e }
+            // Half a wish is worse than none.
+            Journal.note("taking out again what was added: ${e.message()}")
+            let _ = take(mut s, .Some(p.uri), mut p, added)?
+            fail e
+        } }
+        for r in rows { added.push(r.clone()) }
+        place.prev = .Some(Pick { row: rows[rows.len() - 1].clone() })
+        from = to
+    }
+    .Take { list: .Some(p.uri), rows: added }
+}
+
+/// Takes out exactly these rows of `p`, by their places in it: one copy of several, local files too.
+pub fn Session.remove(mut s: Session, mut p: Playlist, which: Vec<u64>) -> Undo needs { World } fails { Error } {
+    let rows = chosen(p, which)?
+    if p.from != 0 || p.rows.len() != p.total {
+        // `which` spoke of the part that the caller sees.
+        complete(mut s, mut p)?
+        return take(mut s, .Some(p.uri), mut p, rows)?
+    }
+    remove_picks(mut s, .Some(p.uri), mut p, [pick_at(p.rows, i) for i in which])?
+}
+
+priv fn chosen(p: Playlist, which: Vec<u64>) -> Vec<Row> fails { Error } {
+    for i in which { if i >= p.rows.len() { fail .NotFound { what: "row ${i + 1} of the playlist" } } }
+    [p.rows[i].clone() for i in which]
+}
+
+/// Takes out rows that are known by themselves, not by their place.
+priv fn take(mut s: Session, list: Option<Uri>, mut p: Playlist, rows: Vec<Row>) -> Undo needs { World } fails { Error } {
+    let picks: Vec<Pick> = []
+    for r in rows {
+        let copies: u64 = 0
+        for x in p.rows { if same_thing(x.uri, r.uri) { copies += 1 } }
+        // One copy among several, without a day or a mark, could be any of them.
+        picks.push(Pick { row: r.clone(), copy: 0, copies: if copies == 1 { 1 } else { 0 } })
+    }
+    remove_picks(mut s, list, mut p, picks)?
+}
+
+priv fn remove_picks(mut s: Session, list: Option<Uri>, mut p: Playlist, picks: Vec<Pick>) -> Undo needs { World } fails { Error } {
+    let which: Vec<u64> = []
+    for x in picks { if find_pick(p.rows, x) is .At(i) { if !which.contains(i) { which.push(i) } } }
+    which.sort()
+    let runs = runs_of(p.rows, which)
+    change(mut s, list, mut p, .Remove { picks: picks.clone() })?
+    .Put { list, runs }
+}
+
+/// The rows at `which` (in order) as runs of neighbours, each with the place it had among the others.
+priv fn runs_of(rows: Vec<Row>, which: Vec<u64>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let i: u64 = 0
+    while i < which.len() {
+        let k = i + 1
+        while k < which.len() && which[k] == which[k - 1] + 1 { k += 1 }
+        out.push(Run { rows: [rows[which[x]].clone() for x in i..k], place: place_at(rows, which[i], which) })
+        i = k
+    }
+    out
+}
+
+/// Moves these rows of `p`, in the order given, before the row that is at `to` now (its length for the end).
+pub fn Session.move_rows(mut s: Session, mut p: Playlist, which: Vec<u64>, to: u64) -> Undo needs { World } fails { Error } {
+    let _ = chosen(p, which)?
+    if p.from != 0 || p.rows.len() != p.total { fail .Garbled { doing: "moving songs", why: "the whole playlist must be read first" } }
+    let sorted = which.clone()
+    sorted.sort()
+    let runs = runs_of(p.rows, sorted)
+    let place = place_at(p.rows, to, which)
+    change(mut s, .Some(p.uri), mut p, .Move { picks: [pick_at(p.rows, i) for i in which], place, block: false })?
+    .Reorder { list: p.uri, runs }
+}
+
+/// A new name.
+pub fn Session.rename(mut s: Session, mut p: Playlist, name: str) -> Undo needs { World } fails { Error } {
+    if name.trim().is_empty() { fail .Refused { why: "a playlist needs a name" } }
+    reword(mut s, mut p, .Some(name.clone()), .None)?
+}
+
+/// New words under the name; "" takes them away.
+pub fn Session.describe(mut s: Session, mut p: Playlist, about: str) -> Undo needs { World } fails { Error } {
+    reword(mut s, mut p, .None, .Some(about.clone()))?
+}
+
+priv fn reword(mut s: Session, mut p: Playlist, name: Option<str>, about: Option<str>) -> Undo needs { World } fails { Error } {
+    let back: Undo = .Words {
+        list: p.uri, name: if name is .None { .None } else { .Some(p.name.clone()) }, about: if about is .None { .None } else { .Some(p.about.clone()) },
+    }
+    // The rows do not matter here, so they need not be read.
+    change(mut s, .Some(p.uri), mut p, .Words { name: name.clone(), about: about.clone() })?
+    if name is .Some(n) { p.name = n.clone() }
+    if about is .Some(t) { p.about = t.clone() }
+    back
+}
+
+/// A new, empty playlist at the top of the library, private unless `public`.
+pub fn Session.new_playlist(mut s: Session, name: str, about: str = "", public: bool = false) -> (Playlist, Undo) needs { World } fails { Error } {
+    if name.trim().is_empty() { fail .Refused { why: "a playlist needs a name" } }
+    let last: Error = .NoApp
+    // The Web API makes one in a single step, which is its own business to finish.
+    for way in ways(s, false) {
+        try {
+            let uri = if way is .WebApi { web_new_playlist(mut s, name, about, public)? } else { client_new_playlist(mut s, name, about, public)? }
+            let p = s.playlist(uri, 0, 0)?
+            return (p, .Take { list: .None, rows: [Row { uri: uri.text() }] })
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn client_new_playlist(mut s: Session, name: str, about: str, public: bool) -> Uri needs { World } fails { Error } {
+    let doing = "making the playlist"
+    let ops: Vec<Vec<u8>> = [words_op(.Some(name.clone()), if about.is_empty() { .None } else { .Some(about.clone()) })]
+    let body = first_ops_message(ops)
+    let kind = "application/x-protobuf"
+    let uri: Option<Uri> = .None
+    for _ in 0u64..3 {
+        let path = if public { "/playlist/v2/playlist" } else { "/playlist/v2/playlist?base-permission=BLOCKED" }
+        match tell(mut s, Ask { method: "POST", path, accept: kind.clone(), kind: kind.clone(), body: body.clone(), extras: false, doing: doing.clone() })? {
+            .Done(b) => {
+                uri = .Some(Uri.parse(words(deep(b, [1], doing)?))?)
+                break
+            },
+            // One that was made without our hearing of it is in nobody's library, so another one does no harm.
+            .Unsure(e) => Journal.note("once more: ${e.message()}"),
+        }
+    }
+    let .Some(u) = uri else { fail .Network { doing, why: "no answer came" } }
+    // It is not in the library yet, so nobody sees one that is not as it should be.
+    let p = s.playlist(u, 0, 0)?
+    if p.name != name || p.about != about {
+        Journal.note("the new playlist's name or words are not as asked; setting them")
+        let _ = reword(mut s, mut p, .Some(name.clone()), .Some(about.clone()))?
+        if s.playlist(u, 0, 0)?.name.is_empty() { fail .Garbled { doing, why: "it has no name" } }
+    }
+    let (open, _) = base_permission(mut s, u)?
+    if open != public {
+        Journal.note("the new playlist is ${if open { "open to all" } else { "private" }}; changing that")
+        set_base_permission(mut s, u, public)?
+        let (now, _) = base_permission(mut s, u)?
+        if now != public { fail .Garbled { doing, why: "it does not become ${if public { "public" } else { "private" }}" } }
+    }
+    let _ = follow_playlist(mut s, u, .Some(Row { uri: u.text(), added_ms: now_ms(), public }))?
+    u
+}
+
+/// Puts a playlist into the library, at the top.
+pub fn Session.follow(mut s: Session, uri: Uri) -> Undo needs { World } fails { Error } { s.save([uri])? }
+
+/// Takes a playlist, artist, album or show out of the library. For a playlist of one's own that is what Spotify calls
+/// deleting it: the playlist itself stays, so `undo` brings it back.
+pub fn Session.unfollow(mut s: Session, uri: Uri) -> Undo needs { World } fails { Error } { s.unsave([uri])? }
+
+priv fn follow_playlist(mut s: Session, uri: Uri, row: Option<Row>) -> Undo needs { World } fails { Error } {
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            if way is .WebApi { web_set_saved(mut s, [uri.text()], true)? } else {
+                let (all, _) = root_list(mut s)?
+                for r in all.rows { if r.uri == uri.text() { return .Nothing } }
+                let r = row.clone() ?? Row { uri: uri.text(), added_ms: now_ms() }
+                change_by(mut s, .Client, .None, mut all, .Add { rows: [r], place: place_at(all.rows, 0, []) })?
+            }
+            return .Take { list: .None, rows: [Row { uri: uri.text() }] }
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn unfollow_playlist(mut s: Session, uri: Uri) -> Undo needs { World } fails { Error } {
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            if way is .WebApi {
+                web_set_saved(mut s, [uri.text()], false)?
+                return .Save([Row { uri: uri.text() }])
+            }
+            let (all, _) = root_list(mut s)?
+            let which = [i for i in 0..all.rows.len() if all.rows[i].uri == uri.text()]
+            if which.is_empty() { return .Nothing }
+            let runs = runs_of(all.rows, which)
+            change_by(mut s, .Client, .None, mut all, .Remove { picks: [pick_at(all.rows, i) for i in which] })?
+            return .Put { list: .None, runs }
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+/// Whether others may open the playlist, and whether it shows on the profile.
+pub fn Session.set_public(mut s: Session, uri: Uri, on: bool) -> Undo needs { World } fails { Error } { set_open(mut s, uri, on, on)? }
+
+priv fn set_open(mut s: Session, uri: Uri, on: bool, shown: bool) -> Undo needs { World } fails { Error } {
+    let last: Error = .NoApp
+    for way in ways(s, false) {
+        try {
+            if way is .Client { return client_set_open(mut s, uri, on, shown)? }
+            let path = "/playlists/${uri.id.text()}"
+            let was = flag_at(web(mut s, .Get, path, "", DOING_EDIT)?, "public")
+            match web_tell(mut s, .Put, path, "{\"public\":$on}", DOING_EDIT)? {
+                .Done(_) => {},
+                .Unsure(e) => fail e.clone(),
+            }
+            return .Public { list: uri, on: was, shown: was }
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn permission_ask(uri: Uri) -> Ask {
+    Ask { path: "/playlist-permission/v1/playlist/${uri.id.text()}/permission/base", accept: "application/json", extras: false, doing: DOING_EDIT }
+}
+
+/// Whether anybody may open the playlist, and the state of that setting.
+priv fn base_permission(mut s: Session, uri: Uri) -> (bool, str) needs { World } fails { Error } {
+    let v = std.json.Value.parse_bytes(ask(mut s, permission_ask(uri))?) ?? .Null
+    let level = text_at(v, "permissionLevel")
+    if level.is_empty() { fail .Garbled { doing: "reading who may see the playlist", why: "it names no level" } }
+    (level != "BLOCKED", text_at(v, "revision"))
+}
+
+priv fn set_base_permission(mut s: Session, uri: Uri, on: bool) needs { World } fails { Error } {
+    let (was, revision) = base_permission(mut s, uri)?
+    if was == on { return }
+    let body = "{${if revision.is_empty() { "" } else { "\"revision\":${quoted(revision)}," }}\"permissionLevel\":\"${if on { "VIEWER" } else { "BLOCKED" }}\"}"
+    // It says how things are to be, so asking twice does no harm.
+    let _ = ask(mut s, Ask { method: "POST", kind: "application/json", body: std.bytes.of_str(body), ..permission_ask(uri) })?
+}
+
+priv fn client_set_open(mut s: Session, uri: Uri, on: bool, shown: bool) -> Undo needs { World } fails { Error } {
+    let (was, _) = base_permission(mut s, uri)?
+    set_base_permission(mut s, uri, on)?
+    let (all, _) = root_list(mut s)?
+    for i in 0..all.rows.len() {
+        if all.rows[i].uri == uri.text() {
+            let before = all.rows[i].public
+            if before != shown { change_by(mut s, .Client, .None, mut all, .Show { pick: pick_at(all.rows, i), on: shown })? }
+            return .Public { list: uri, on: was, shown: before }
+        }
+    }
+    .Public { list: uri, on: was, shown: false }
+}
+
+/// Takes back what a change answered; the answer does it again.
+pub fn Session.undo(mut s: Session, u: Undo) -> Undo needs { World } fails { Error } {
+    match u {
+        .Nothing => .Nothing,
+        .Save(rows) => {
+            set_saved(mut s, rows, true)?
+            .Unsave(rows.clone())
+        },
+        .Unsave(rows) => {
+            set_saved(mut s, rows, false)?
+            .Save(rows.clone())
+        },
+        .Take { list, rows } => {
+            let p = read_whole(mut s, list)?
+            // What we added has our day; the library's own rows are known by their address alone.
+            if list is .None {
+                let which = [i for i in 0..p.rows.len() if rows.find_index({ r => r.uri == p.rows[i].uri }) is .Some(_)]
+                return remove_picks(mut s, list, mut p, [pick_at(p.rows, i) for i in which])?
+            }
+            take(mut s, list, mut p, rows)?
+        },
+        .Put { list, runs } => {
+            let p = read_whole(mut s, list)?
+            let back: Vec<Row> = []
+            for r in runs {
+                // Their old marks are gone with them.
+                let rows = [Row { mark: "", ..x.clone() } for x in r.rows]
+                change(mut s, list, mut p, .Add { rows: rows.clone(), place: r.place.clone() })?
+                for x in rows { back.push(x.clone()) }
+            }
+            .Take { list, rows: back }
+        },
+        .Reorder { list, runs } => {
+            let p = s.whole_playlist(list)?
+            let before: Vec<u64> = []
+            for r in runs { for x in r.rows { if find_pick(p.rows, Pick { row: x.clone() }) is .At(i) { before.push(i) } } }
+            before.sort()
+            let again = runs_of(p.rows, before)
+            for r in runs {
+                change(mut s, .Some(list), mut p, .Move { picks: [Pick { row: x.clone() } for x in r.rows], place: r.place, block: false })?
+            }
+            .Reorder { list, runs: again }
+        },
+        .Words { list, name, about } => {
+            let p = s.playlist(list, 0, 0)?
+            reword(mut s, mut p, name, about)?
+        },
+        .Public { list, on, shown } => set_open(mut s, list, on, shown)?,
+        .Arrange { runs } => undo_arrange(mut s, runs)?,
+        .Pinned { what, on } => if on { s.pin(what)? } else { s.unpin(what)? },
+        .FolderName { folder, name } => s.rename_folder(folder, name)?,
+        .All(them) => {
+            let back: Vec<Undo> = []
+            // The last change goes first.
+            for i in 0..them.len() { back.push(s.undo(them[them.len() - 1 - i])?) }
+            .All(back)
+        },
+    }
+}

@@ -1,0 +1,466 @@
+namespace visuals.vis
+
+priv const HELP: str = "vis: sound goes in, moving pictures come out
+
+  vis new NAME              start a visual, NAME.wgsl
+  vis check FILE            errors with their line; blank, slow, or flashing too hard
+  vis shot FILE --at 12.5   a picture of that second; several (--at 3,12.5,40) make a sheet
+  vis film FILE             a video (needs ffmpeg)
+  vis list                  the visuals that come with it; their names work as FILE
+  vis web [FILE]            try it in the browser; FILE is read again when it changes
+
+  --song FILE  (or demo, heavy, metal, piano, talk, drums)   -o FILE   --size 1280x720   --set NAME=VALUE   --cover IMAGE
+  film: --from 30 --for 10 --fps 60
+
+A visual is one file: fn shade(uv: vec2f, px: vec2f) -> vec4f { ... }, colours 0..1 as the screen shows them.
+  sound.NAME       bass mid high, bass_slow mid_slow high_slow, loudness onset beat phase beats tempo sure build drop,
+                   kick snare hat: 1 at a hit, then falling, -0.5 * log(sound.kick) seconds ago; kicks snares hats: how many;
+                   drums: how much of them there is; part turn force: the song's parts, counted; 1 when one begins, falling; how hard it came in,
+                   width flow alive (0..1, but beats counts, tempo is per minute, flow is seconds that run with the loudness);
+                   pace: 1 at 60 pictures a second, 0.5 at 120: multiply what changes from last(uv) by it
+  spectrum(x)      0..1, low to high    past(x, seconds)  the same, up to 2.9 s ago
+  wave(x) waves(x) the waveform, -1..1; left and right
+  last(uv)         the last picture     glow(uv, size)    the same, blurred
+  frame.time, frame.resolution, aspect_uv(px), rot2(p, angle), hash12, gnoise, gnoise3, fbm, palette, mix_oklab
+Sliders are fields of `struct Params` with a comment above: // @range(0, 2) default(1) label(\"Speed\")
+or // @color default(var(--cover-1, #ff8800)); read them as params.NAME. `vis new` writes an example.
+"
+
+priv struct Args {
+    priv words: Vec<str> = []
+    priv song: str = ""
+    priv out: str = ""
+    priv cover: str = ""
+    priv ats: Vec<f32> = []
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv fps: u64 = 60
+    priv from: f32 = 0.0
+    priv length: f32 = 0.0
+    priv set: Vec<shader.Setting> = []
+}
+
+priv fn number(s: str, name: str) -> f32 fails { Failed } {
+    (try { std.num.parse_f64(s)? } catch { _ => fail Failed { text: "$name wants a number, not `$s`" } }).to_f32()
+}
+
+priv fn read_args(args: Vec<str>) -> Args fails { Failed } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let w: str = args[i].clone()
+        i += 1
+        if !w.starts_with("-") {
+            a.words.push(w)
+            continue
+        }
+        if i >= args.len() { fail Failed { text: "`$w` wants a value" } }
+        let v: str = args[i].clone()
+        i += 1
+        if w == "--song" { a.song = v } else if w == "-o" { a.out = v } else if w == "--cover" { a.cover = v } else if w == "--at" {
+            for part in v.split(",") { a.ats.push(number(part, w)?) }
+        } else if w == "--size" {
+            let parts = v.split("x")
+            if parts.len() != 2 { fail Failed { text: "--size wants 1280x720, not `$v`" } }
+            a.width = number(parts[0], w)?.to_u64()
+            a.height = number(parts[1], w)?.to_u64()
+            if a.width < 16 || a.height < 16 || a.width > 8192 || a.height > 8192 { fail Failed { text: "--size is 16 to 8192 each way" } }
+        } else if w == "--fps" {
+            a.fps = std.num.clamp(number(v, w)?.to_u64(), 1, 240)
+        } else if w == "--from" { a.from = std.f32.max(number(v, w)?, 0.0) } else if w == "--for" { a.length = std.f32.max(number(v, w)?, 0.0) } else if w == "--set" {
+            let parts = v.split("=")
+            if parts.len() != 2 { fail Failed { text: "--set wants NAME=VALUE, not `$v`" } }
+            a.set.push(shader.Setting { name: parts[0].clone(), value: parts[1].clone() })
+        } else { fail Failed { text: "no option `$w`; see `vis --help`" } }
+    }
+    a
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { if (try std.sys.Stdio.write_out("$s\n")).is_err() { return } }
+
+/// The text of a visual: a file, or one that comes with it.
+priv fn source_of(name: str) -> str needs { std.sys.Fs } fails { Failed } {
+    if visuals.built_in(name) is .Some(s) { return s }
+    try { std.sys.Fs.read_text(name)? } catch {
+        std.sys.IoError { .. } => fail Failed { text: "cannot read `$name`: not a file, nor one of `vis list`" }
+        std.Malformed { .. } => fail Failed { text: "`$name` is not text" }
+    }
+}
+
+priv fn read_look(name: str, a: Args) -> Look needs { std.sys.Fs } fails { Failed } {
+    let source = source_of(name)?
+    let visual = try { visuals.Visual.read(source)? } catch { p => fail Failed { text: problem_text(name, source, p) } }
+    let tokens: Vec<shader.Setting> = []
+    if a.cover != "" {
+        let bytes = try { std.sys.Fs.read(a.cover)? } catch { _ => fail Failed { text: "cannot read `${a.cover}`" } }
+        let picture = try { image.decode(bytes, image.Caps.default())? } catch { _ => fail Failed { text: "`${a.cover}` is not a picture read here" } }
+        tokens = visuals.cover_tokens(picture.pixels)
+    }
+    let look = Look { visual, set: a.set.clone(), tokens }
+    // A wrong name or value should be told now, not at the first picture.
+    let _ = try { look.visual.pack(look.set, look.tokens, visuals.Signals {})? } catch { visuals.Problem { what, .. } => fail Failed { text: what } }
+    look
+}
+
+priv fn problem_text(name: str, source: str, p: visuals.Problem) -> str {
+    let out: str = if p.line > 0 { "$name:${p.line}: ${p.what}" } else { "$name: ${p.what}" }
+    if p.line > 0 {
+        let lines = source.split("\n")
+        if p.line <= lines.len() { out.push("\n    ${lines[p.line - 1].trim()}") }
+    }
+    if p.fix != "" { out.push("\n  -> ${p.fix}") }
+    out
+}
+
+/// The samples of a song; anything but a plain WAV file goes through ffmpeg.
+priv fn read_song(a: Args) -> Vec<f32> needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    if a.song == "" || a.song == "demo" { return visuals.songs.demo() }
+    if a.song == "heavy" { return visuals.songs.heavy() }
+    if a.song == "metal" { return visuals.songs.metal() }
+    if a.song == "piano" { return visuals.songs.piano() }
+    if a.song == "talk" { return visuals.songs.talk(150.0) }
+    if a.song == "drums" { return visuals.songs.drums(128.0, 40.0, true) }
+    let bytes = try { std.sys.Fs.read(a.song)? } catch { _ => fail Failed { text: "cannot read the song `${a.song}`" } }
+    if read_wav(bytes) is .Some(s) { return s }
+    let c = std.sys.command("ffmpeg")
+    for w in ["-v", "error", "-i", a.song.clone(), "-ac", "2", "-ar", "44100", "-f", "f32le", "-"] { c.args.push(w.clone()) }
+    let got = try { std.sys.run_bytes(c, 2000000000)? } catch { _ => fail Failed { text: "`${a.song}` is no plain WAV file, and there is no ffmpeg to read it with" } }
+    let out: Vec<f32> = Vec.with_capacity(got.stdout.len() / 4)
+    for i in 0..got.stdout.len() / 4 {
+        let p = i * 4
+        out.push(std.f32.from_bits(got.stdout[p].to_u32() | (got.stdout[p + 1].to_u32() << 8) | (got.stdout[p + 2].to_u32() << 16) | (got.stdout[p + 3].to_u32() << 24)))
+    }
+    if out.is_empty() { fail Failed { text: "ffmpeg cannot read `${a.song}`" } }
+    out
+}
+
+priv fn save_png(path: str, pixels: Vec<u8>, w: u64, h: u64) needs { std.sys.Fs } fails { Failed } {
+    let rgba = pixels.clone()
+    for i in 0..w * h {
+        rgba[i * 4] = pixels[i * 4 + 2]
+        rgba[i * 4 + 2] = pixels[i * 4]
+    }
+    let png = try { image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: rgba })? } catch { _ => fail Failed { text: "the picture cannot be saved" } }
+    try { std.sys.Fs.write(path, png)? } catch { _ => fail Failed { text: "cannot write `$path`" } }
+}
+
+/// Pictures drawn before the one asked for, so that what feeds on the last picture is well on its way.
+priv const WARM: u64 = 360
+
+priv fn shot(name: str, a: Args) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, visuals.metal.Mtl } fails { Failed } {
+    let look = read_look(name, a)?
+    let song = read_song(a)?
+    let ats: Vec<u64> = []
+    for t in a.ats { ats.push(std.num.max(std.f32.round(std.f32.max(t, 0.0) * a.fps.to_f32()).to_u64(), 1)) }
+    if ats.is_empty() { ats.push(std.f32.round(12.5 * a.fps.to_f32()).to_u64()) }
+    ats.sort()
+    let many = ats.len()
+    let w = if a.width > 0 { a.width } else if many == 1 { 1280 } else { 640 }
+    let h = if a.height > 0 { a.height } else if many == 1 { 720 } else { 360 }
+    let columns: u64 = if many == 1 { 1 } else if many <= 4 { 2 } else if many <= 9 { 3 } else { 4 }
+    let rows = (many + columns - 1) / columns
+    let gap: u64 = if many == 1 { 0 } else { 8 }
+    let sheet_w = columns * w + (columns - 1) * gap
+    let sheet_h = rows * h + (rows - 1) * gap
+    let sheet: Vec<u8> = Vec.filled(sheet_w * sheet_h * 4, 255u8)
+    let p = Player.open(look, w, h, a.fps)?
+    defer Player.close(move p)
+    let pixels: Vec<u8> = []
+    for i in 0..many {
+        if p.gpu == 0.0 {
+            if ats[i] > WARM { p.skip(song, ats[i] - WARM) }
+            p.step(look, song)?
+        }
+        // A heavy visual warms up for fewer pictures, so that the wait stays short.
+        let warm = std.num.clamp((20.0 / std.f64.max(p.gpu, 0.0001)).to_u64(), 10, WARM)
+        if ats[i] > warm + p.at() { p.skip(song, ats[i] - warm) }
+        while p.at() < ats[i] { p.step(look, song)? }
+        p.pixels(mut pixels)
+        let x0 = i % columns * (w + gap)
+        let y0 = i / columns * (h + gap)
+        for y in 0..h {
+            for x in 0..w * 4 { sheet[((y0 + y) * sheet_w + x0) * 4 + x] = pixels[y * w * 4 + x] }
+        }
+    }
+    let out: str = if a.out != "" { a.out.clone() } else { "${stem(name)}.png" }
+    save_png(out, sheet, sheet_w, sheet_h)?
+    let when: Vec<str> = [fixed(t.to_f32() / a.fps.to_f32(), 2) for t in ats]
+    say("$out: ${std.text.join(when, ", ")} s${if many > 1 { ", in rows from the top left" } else { "" }}; ${fixed((p.gpu * 1000.0).to_f32(), 1)} ms a picture")
+}
+
+priv fn stem(name: str) -> str {
+    let last = name.split("/")
+    let s: str = last[last.len() - 1].clone()
+    if s.ends_with(".wgsl") { s[0..s.len() - 5].clone() } else { s }
+}
+
+priv fn film(name: str, a: Args) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, visuals.metal.Mtl } fails { Failed } {
+    let look = read_look(name, a)?
+    let song = read_song(a)?
+    let w = if a.width > 0 { a.width / 2 * 2 } else { 1920u64 }
+    let h = if a.height > 0 { a.height / 2 * 2 } else { 1080u64 }
+    let seconds = song.len().to_f32() / 88200.0
+    if a.from >= seconds { fail Failed { text: "the song is only ${fixed(seconds, 1)} s long" } }
+    let length = if a.length > 0.0 { std.f32.min(a.length, seconds - a.from) } else { seconds - a.from }
+    let first = (a.from * a.fps.to_f32()).to_u64()
+    let count = std.num.max((length * a.fps.to_f32()).to_u64(), 1)
+    let out: str = if a.out != "" { a.out.clone() } else { "${stem(name)}.mp4" }
+    // The sound goes in through a file of its own, for the time of the film.
+    let sound: str = "$out.sound.wav"
+    let start = first * 44100 / a.fps * 2
+    let end = std.num.min(start + count * 44100 / a.fps * 2, song.len())
+    try { std.sys.Fs.write(sound, write_wav(song[start..end]))? } catch { _ => fail Failed { text: "cannot write beside `$out`" } }
+    defer { let _ = try std.sys.Fs.remove(sound) }
+    let c = std.sys.command("ffmpeg")
+    for word in ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", "${w}x$h", "-r", "${a.fps}", "-i", "-", "-i", sound.clone(),
+        "-vf", "scale=out_color_matrix=bt709", "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+        "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out.clone()] { c.args.push(word.clone()) }
+    c.stdout = .Null
+    c.stderr = .Inherit
+    let p = Player.open(look, w, h, a.fps)?
+    defer Player.close(move p)
+    if first > WARM { p.skip(song, first - WARM) }
+    while p.at() < first { p.step(look, song)? }
+    let child = try { std.sys.spawn_stdin(c)? } catch { _ => fail Failed { text: "there is no ffmpeg: `brew install ffmpeg`" } }
+    let pixels: Vec<u8> = []
+    let gpu: f64 = 0.0
+    let broke = false
+    for _ in 0..count {
+        if (try p.step(look, song)).is_err() { broke = true }
+        gpu += p.gpu
+        p.pixels(mut pixels)
+        if (try child.write_all(pixels)).is_err() { broke = true }
+        if broke { break }
+    }
+    let done = std.sys.PipeChild.close(move child) catch { _ => fail Failed { text: "ffmpeg stopped" } }
+    if broke || !(done.status is .Code(0)) { fail Failed { text: "ffmpeg could not write `$out`" } }
+    say("$out: ${fixed(length, 1)} s, ${w}x$h; drawing took ${fixed((gpu / count.to_f64() * 1000.0).to_f32(), 2)} ms a picture")
+}
+
+priv fn check(name: str, a: Args) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, visuals.metal.Mtl } fails { Failed } {
+    let look = read_look(name, a)?
+    let song = read_song(a)?
+    let fine = true
+    // Tiny first: a second of it at 160x90 says whether the rest may be drawn, and how large.
+    let first = Player.open(look, 160, 90, 60)?
+    defer Player.close(move first)
+    let late: u64 = 0
+    for _ in 0u64..60 {
+        first.step(look, song)?
+        // Once or twice it may be another program that is slow.
+        late = if first.guess(1920, 1080) > 0.5 { late + 1 } else { 0 }
+        if late > 12 { break }
+    }
+    if first.guess(1920, 1080) > 0.5 {
+        say("$name: far too slow: about ${fixed((first.guess(1920, 1080) * 1000.0).to_f32(), 0)} ms a picture at 1920x1080\n  -> Fewer turns in loops, fewer octaves of noise, fewer calls inside loops.")
+        return false
+    }
+    // The whole song small, for flashes and blanks, then a little of the loudest at full size, for speed.
+    // Thin lines look fatter in small pictures, and flash more: as large as there is time for.
+    let much = (song.len() / 1470).to_f64()
+    let w: u64 = if first.guess(640, 360) * much < 6.0 { 640 } else if first.guess(320, 180) * much < 6.0 { 320 } else { 160 }
+    let h = w * 9 / 16
+    let p = Player.open(look, w, h, 60)?
+    defer Player.close(move p)
+    let flashes = visuals.Flashes.new(60.0)
+    let pixels: Vec<u8> = []
+    let frames = song.len() / 1470
+    let blank: u64 = 0
+    let looked: u64 = 0
+    let blank_at: f32 = 0.0
+    let white: u64 = 0
+    let moves: bool = false
+    let before: Vec<u8> = []
+    let loudest: u64 = 0
+    let top: f32 = -1.0
+    let spent: f64 = 0.0
+    for i in 0..frames {
+        p.step(look, song)?
+        spent += p.gpu
+        if spent > 7.0 {
+            say("$name: looked at the first ${fixed(i.to_f32() / 60.0, 0)} s only, for it is slow")
+            break
+        }
+        p.pixels(mut pixels)
+        flashes.see(pixels, w, h)
+        let s = p.signals()
+        let much = s.loudness + s.drop * 2.0 + s.bass_slow
+        if much > top {
+            top = much
+            loudest = i
+        }
+        if i > 120 && i % 30 == 0 && s.loudness > 0.3 {
+            looked += 1
+            let low: u64 = 255
+            let high: u64 = 0
+            let sum: u64 = 0
+            for k in 0..w * h {
+                let v = (pixels[k * 4].to_u64() + pixels[k * 4 + 1].to_u64() * 2 + pixels[k * 4 + 2].to_u64()) / 4
+                low = std.num.min(low, v)
+                high = std.num.max(high, v)
+                sum += v
+            }
+            if high - low < 12 {
+                blank += 1
+                if blank == 1 { blank_at = i.to_f32() / 60.0 }
+            }
+            if sum / (w * h) > 235 { white += 1 }
+            if !before.is_empty() && !moves {
+                let far: u64 = 0
+                for k in 0..w * h * 4 { if before[k].to_i64() - pixels[k].to_i64() > 6 || pixels[k].to_i64() - before[k].to_i64() > 6 { far += 1 } }
+                moves = far > w * h / 100
+            }
+            before = pixels.clone()
+        }
+    }
+    let (wide, high): (u64, u64) = if a.width > 0 { (a.width, a.height) } else { (1920, 1080) }
+    let big = Player.open(look, wide, high, 60)?
+    defer Player.close(move big)
+    big.skip(song, if loudest > 30 { loudest - 30 } else { 0 })
+    let times: Vec<f64> = []
+    for _ in 0..std.num.clamp((2.0 / first.guess(wide, high)).to_u64(), 5, 60) {
+        big.step(look, song)?
+        times.push(big.gpu * 1000.0)
+    }
+    times.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let usual = times[times.len() / 2].to_f32()
+    if looked > 0 && blank * 2 > looked {
+        fine = false
+        say("$name: the picture is blank (one colour) for much of the song, first at ${fixed(blank_at, 1)} s\n  -> Look at it with `vis shot $name --at ${fixed(blank_at, 1)}`.")
+    } else if looked > 0 && white * 2 > looked {
+        fine = false
+        say("$name: the picture is almost white for much of the song\n  -> Colours over 1 are cut off; with last(uv), keep less of it each time.")
+    } else if !moves && looked > 1 {
+        fine = false
+        say("$name: nothing moves\n  -> Use the sound or frame.time.")
+    }
+    if usual > 8.0 {
+        fine = false
+        say("$name: slow: ${fixed(usual, 1)} ms a picture at ${wide}x$high, and a 60 Hz screen has 16.7 ms on a fast Mac or a slow one\n  -> Fewer steps in loops, fewer octaves of noise.")
+    }
+    if flashes.harsh() {
+        fine = false
+        say("$name: flashes ${fixed(flashes.worst, 0)} times in the second before ${fixed(flashes.at, 1)} s; more than 3 can cause seizures\n  -> Follow the smooth signals (bass_slow, loudness), or let light fall slowly: mix it with last(uv).")
+    }
+    let state: str = if fine { "good" } else { "it runs" }
+    say("$name: $state. \"${look.visual.name()}\", ${look.visual.sliders().len()} sliders, ${fixed(usual, 2)} ms a picture at ${wide}x$high, at most ${fixed(flashes.worst, 0)} flashes a second")
+    fine
+}
+
+priv fn start(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let path: str = if name.ends_with(".wgsl") { name.clone() } else { "$name.wgsl" }
+    if std.sys.Fs.exists(path) ?? false { fail Failed { text: "`$path` is there already" } }
+    let title: str = stem(path)
+    try { std.sys.write_text(path, visuals.STARTER.replace("NAME", title))? } catch { _ => fail Failed { text: "cannot write `$path`" } }
+    say("$path. Change it, then: vis check $path; vis shot $path --at 12,39")
+}
+
+/// What the ear says over a song, for whoever works on the ear.
+priv fn hear(a: Args) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let song = read_song(a)?
+    let ear = visuals.Ear.new()
+    let out: str = "second"
+    for n in visuals.SIGNALS { out.push(" $n") }
+    out.push("\n")
+    // Four times a second, or --fps.
+    let every = 88200 / if a.fps == 60 { 4 } else { a.fps }
+    for i in 0..song.len() / every {
+        ear.hear(song[i * every..(i + 1) * every])
+        out.push(fixed((i + 1).to_f32() * every.to_f32() / 88200.0, 2))
+        for v in ear.signals().values() { out.push(" ${fixed(v, 2)}") }
+        for v in ear.inside() { out.push(" ${fixed(v, 4)}") }
+        out.push("\n")
+    }
+    say(out)
+}
+
+/// What the ear costs over a song: each piece of 512 frames by itself, and the signals of a picture.
+priv fn time(a: Args) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failed } {
+    let song = read_song(a)?
+    let ear = visuals.Ear.new()
+    let each: Vec<f32> = []
+    let packed: Vec<f32> = []
+    let sum: f32 = 0.0
+    let pictures: f32 = 0.0
+    for i in 0..song.len() / 1024 {
+        let from = std.sys.Clock.now()
+        ear.hear(song[i * 1024..(i + 1) * 1024])
+        let to = std.sys.Clock.now()
+        let _ = ear.signals()
+        ear.pack(mut packed)
+        pictures += (std.sys.Clock.now() - to).to_f32() / 1000.0
+        each.push((to - from).to_f32() / 1000.0)
+        sum += each[i]
+    }
+    let n = each.len().to_f32()
+    each.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    say("512 frames (11.6 ms): ${fixed(sum / n, 1)} us, ${fixed(sum / n / 116.1, 3)}% of a core; 99 in 100 under ${fixed(each[each.len() * 99 / 100], 0)}, 999 in 1000 under ${fixed(each[each.len() * 999 / 1000], 0)}, worst ${fixed(each[each.len() - 1], 0)} us; signals and pack ${fixed(pictures / n, 1)} us a picture")
+}
+
+priv fn work() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, visuals.metal.Mtl } fails { Failed } {
+    let all = std.os.args()
+    if all.is_empty() || all[0] == "help" || all[0] == "--help" || all[0] == "-h" {
+        say(HELP)
+        return 0
+    }
+    let a = read_args(all)?
+    let command: str = if a.words.is_empty() { "" } else { a.words[0].clone() }
+    if command == "list" {
+        for l in visuals.looks() {
+            let v = try { visuals.Visual.read(l.source)? } catch { p => fail Failed { text: problem_text(l.id, l.source, p) } }
+            say("${l.id}  ${v.name()}: ${v.about()}")
+        }
+        return 0
+    }
+    if command == "hear" {
+        hear(a)?
+        return 0
+    }
+    if command == "time" {
+        time(a)?
+        return 0
+    }
+    if command == "song" {
+        let out: str = if a.out != "" { a.out.clone() } else { "demo.wav" }
+        try { std.sys.Fs.write(out, write_wav(read_song(a)?))? } catch { _ => fail Failed { text: "cannot write `$out`" } }
+        return 0
+    }
+    if command == "web" {
+        let file: str = if a.words.len() > 1 { a.words[1].clone() } else { "" }
+        if file != "" { let _ = source_of(file)? }
+        web(file)?
+        return 0
+    }
+    if !(command == "new" || command == "check" || command == "shot" || command == "film") { fail Failed { text: "no command `$command`; see `vis --help`" } }
+    if a.words.len() != 2 { fail Failed { text: "`vis $command` wants one name" } }
+    let name: str = a.words[1].clone()
+    if command == "new" { start(name)? } else if command == "shot" { shot(name, a)? } else if command == "film" { film(name, a)? } else if !check(name, a)? { return 1 }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, visuals.metal.Mtl } {
+        try { work()? } catch {
+            Failed { text } => {
+                std.sys.Stdio.eprintln(text)
+                1
+            }
+        }
+    }
+}
+
+/// `x` with `digits` places.
+priv fn fixed(x: f32, digits: u64) -> str {
+    let k: f32 = if digits == 0 { 1.0 } else if digits == 1 { 10.0 } else if digits == 2 { 100.0 } else if digits == 3 { 1000.0 } else { 10000.0 }
+    let v = std.f32.round(x.abs() * k).to_u64()
+    let out: str = if x < 0.0 && v > 0 { "-" } else { "" }
+    let whole = k.to_u64()
+    out.push("${v / whole}")
+    if digits > 0 {
+        out.push(".")
+        let rest: str = "${v % whole}"
+        for _ in rest.len()..digits { out.push("0") }
+        out.push(rest)
+    }
+    out
+}

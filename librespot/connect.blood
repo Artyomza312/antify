@@ -1,0 +1,372 @@
+/// Spotify Connect: other devices see what plays here and can steer it, and the other way round.
+namespace librespot
+
+priv const DOING_DEVICES: str = "speaking to your other devices"
+
+/// A device of the person's, this one too once it has appeared.
+pub struct Device {
+    pub id: str
+    pub name: str
+    /// "computer", "phone", "speaker", ..
+    pub kind: str
+    pub active: bool
+    /// Percent.
+    pub volume: u32
+    pub is_me: bool
+}
+
+/// What plays, here or elsewhere.
+pub struct Playing {
+    /// Where the song comes from: a playlist, an album; "" for songs by themselves.
+    pub context: str = ""
+    pub song: str = ""
+    pub ms: u64 = 0
+    /// The place in the song at the moment `since_ms` (since 1970); it goes on from there if `running`.
+    pub at_ms: u64 = 0
+    pub since_ms: i64 = 0
+    pub running: bool = false
+    pub shuffle: bool = false
+    pub repeat_all: bool = false
+    pub repeat_one: bool = false
+    /// The songs that come next.
+    pub next: Vec<str> = []
+}
+
+/// What a device can be told.
+pub enum Command {
+    /// A context, or `songs` by themselves; starts at song `song` or number `index`.
+    Play { context: str, songs: Vec<str>, song: str, index: u64, at_ms: u64 }
+    Pause
+    Resume
+    Next
+    Previous
+    Seek(u64)
+    Shuffle(bool)
+    /// All of it over and over, or the one song.
+    Repeat { all: bool, one: bool }
+    Queue(str)
+    /// Percent.
+    Volume(u32)
+}
+
+priv struct Cluster { priv active: str = "", priv devices: Vec<Device> = [], priv playing: Option<Playing> = .None }
+
+/// This device as others see it.
+priv struct Me {
+    priv name: str = ""
+    priv volume: u32 = 65_535
+    priv playing: Option<Playing> = .None
+    /// A new one for each song played.
+    priv play_id: str = ""
+    priv session_id: str = ""
+    priv active_since: u64 = 0
+    priv message_id: u32 = 0
+    priv last_from: str = ""
+    priv last_id: u32 = 0
+}
+
+@derive(Copy)
+priv enum Reason { NewDevice, Changed, VolumeChanged, Inactive }
+
+priv fn percent_of(volume: u64) -> u32 { ((volume * 100 + 32_767) / 65_535).to_u32() }
+
+priv fn kind_word(n: u64) -> str {
+    match n { 1 => "computer", 2 => "tablet", 3 => "phone", 4 => "speaker", 5 => "tv", 6 => "receiver", 8 => "dongle", 9 => "console", 10 | 11 => "cast", 12 => "car", 13 => "watch", _ => "device" }
+}
+
+priv fn read_playing(b: [u8]) -> Playing fails { Error } {
+    let p = Playing {}
+    let paused = false
+    for f in parts(b, DOING_DEVICES)? {
+        let d = cut(b, f)
+        match f.n {
+            1 => { p.since_ms = f.value.to_i64() },
+            2 => { p.context = words(d) },
+            7 => { p.song = words(deep(d, [1], DOING_DEVICES)?) },
+            10 => { p.at_ms = f.value },
+            11 => { p.ms = f.value },
+            12 => { p.running = f.value != 0 },
+            13 => { paused = f.value != 0 },
+            16 => for o in parts(d, DOING_DEVICES)? {
+                if o.n == 1 { p.shuffle = o.value != 0 }
+                if o.n == 2 { p.repeat_all = o.value != 0 }
+                if o.n == 3 { p.repeat_one = o.value != 0 }
+            },
+            20 => p.next.push(words(deep(d, [1], DOING_DEVICES)?)),
+            _ => {},
+        }
+    }
+    // A paused player says both that it plays and that it is paused.
+    if paused { p.running = false }
+    p
+}
+
+priv fn read_cluster(b: [u8]) -> Cluster fails { Error } {
+    let c = Cluster {}
+    for f in parts(b, DOING_DEVICES)? {
+        let d = cut(b, f)
+        if f.n == 2 { c.active = words(d) }
+        if f.n == 3 { c.playing = .Some(read_playing(d)?) }
+        if f.n == 4 {
+            let info = deep(d, [2], DOING_DEVICES)?
+            let one = Device { id: words(deep(d, [1], DOING_DEVICES)?), name: "", kind: "device", active: false, volume: 0, is_me: false }
+            for q in parts(info, DOING_DEVICES)? {
+                if q.n == 2 { one.volume = percent_of(q.value) }
+                if q.n == 3 { one.name = words(cut(info, q)) }
+                if q.n == 7 { one.kind = kind_word(q.value) }
+            }
+            c.devices.push(move one)
+        }
+    }
+    for d in mut c.devices { d.active = d.id == c.active }
+    c
+}
+
+/// The person's devices that are on, as Spotify last told. Needs `listen`.
+pub fn Session.devices(s: Session) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for d in s.live.cluster.devices {
+        let one = d.clone()
+        one.is_me = d.id == s.device
+        // Without a name we only listen, and that is no device to anyone.
+        if !one.is_me || !s.live.me.name.is_empty() { out.push(move one) }
+    }
+    out
+}
+
+/// What plays on whatever device plays, as Spotify last told.
+pub fn Session.elsewhere(s: Session) -> Option<Playing> {
+    if s.live.cluster.active == s.device || s.live.cluster.active.is_empty() { return .None }
+    s.live.cluster.playing.clone()
+}
+
+/// Shows this Mac in Spotify's list of devices under `name`; "" takes it out again. Other devices can then steer it:
+/// their wishes come as `Event.Told`.
+pub fn Session.appear(mut s: Session, name: str) needs { World } fails { Error } {
+    s.live.on = true
+    s.live.me.name = name.clone()
+    if !s.live.connection.is_empty() { me_announce(mut s, .NewDevice)? }
+}
+
+/// Tells Spotify what plays here now, at every new song, pause, seek or change of the queue; `.None` when this
+/// device stops being the one that plays.
+pub fn Session.plays(mut s: Session, now: Option<Playing>) needs { World } fails { Error } {
+    let new_song = if now is .Some(n) { if s.live.me.playing is .Some(old) { old.song != n.song || (n.at_ms == 0 && old.at_ms > 0) } else { true } } else { false }
+    if new_song { s.live.me.play_id = std.enc.hex_str(random(16)?) }
+    let was = s.live.me.playing is .Some(_)
+    if now is .Some(_) { if !was { s.live.me.active_since = now_ms().to_u64() } }
+    s.live.me.playing = now.clone()
+    if s.live.connection.is_empty() { return }
+    if now is .Some(_) || was { me_announce(mut s, if now is .Some(_) { .Changed } else { .Inactive })? }
+}
+
+/// The loudness here, in percent, for the others to see.
+pub fn Session.volume_here(mut s: Session, percent: u32) needs { World } fails { Error } {
+    s.live.me.volume = std.num.min(percent, 100) * 65_535 / 100
+    if !s.live.connection.is_empty() && !s.live.me.name.is_empty() { me_announce(mut s, .VolumeChanged)? }
+}
+
+/// PutStateRequest
+priv fn state_message(me: Me, device: str, reason: Reason, now: u64) -> Vec<u8> {
+    let shown = !me.name.is_empty()
+    let can = proto.Writer.new()
+    can.bool(2, shown) // can_be_player
+    can.bool(5, true) // gaia_eq_connect_id
+    can.bool(7, true) // is_observable
+    can.int32(8, 64) // volume_steps
+    if shown { for t in ["audio/episode", "audio/track", "audio/local"] { can.present_string(9, t) } }
+    can.bool(10, true) // command_acks
+    can.bool(12, !shown) // hidden
+    can.bool(15, true) // supports_playlist_v2
+    can.bool(16, shown) // is_controllable
+    can.bool(19, shown) // supports_transfer_command
+    can.bool(20, shown) // supports_command_request
+    can.bool(22, true) // needs_full_player_state
+    can.bool(23, true) // supports_gzip_pushes
+    can.bool(25, shown) // supports_set_options_command
+    can.int32(30, 4) // VERY_HIGH
+    let info = proto.Writer.new()
+    info.bool(1, shown)
+    info.uint32(2, me.volume)
+    info.string(3, if shown { me.name.clone() } else { "Blood music" })
+    info.message(4, can.view_of())
+    info.string(6, "0.8.0")
+    info.int32(7, 1) // COMPUTER
+    info.string(9, "3.2.6")
+    info.string(10, device)
+    info.string(13, CLIENT_ID)
+    let d = proto.Writer.new()
+    d.message(1, info.view_of())
+    d.message(2, player_message(me))
+    let w = proto.Writer.new()
+    w.message(2, d.view_of())
+    w.int32(3, 2) // CONNECT_STATE
+    w.bool(4, me.playing is .Some(_))
+    w.int32(5, match reason { .NewDevice => 3, .Changed => 4, .VolumeChanged => 5, .Inactive => 7 })
+    w.uint32(6, me.message_id)
+    w.string(7, me.last_from)
+    w.uint32(8, me.last_id)
+    w.uint64(9, me.active_since)
+    w.uint64(12, now)
+    w.finish()
+}
+
+priv fn provided(uri: str, context: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, uri)
+    if !context.is_empty() {
+        for k in ["context_uri", "entity_uri"] {
+            let e = proto.Writer.new()
+            e.present_string(1, k)
+            e.present_string(2, context)
+            w.message(3, e.view_of())
+        }
+    }
+    w.string(6, "context")
+    w.finish()
+}
+
+/// PlayerState
+priv fn player_message(me: Me) -> Vec<u8> {
+    let w = proto.Writer.new()
+    let .Some(p) = me.playing else {
+        w.message(5, [])
+        w.double(9, 1.0)
+        w.bool(15, true)
+        w.message(16, [])
+        w.message(18, [])
+        w.string(23, me.session_id)
+        return w.finish()
+    }
+    w.int64(1, p.since_ms)
+    w.string(2, p.context)
+    if !p.context.is_empty() { w.string(3, "context://${p.context}") }
+    let origin = proto.Writer.new()
+    origin.string(1, "blood-music")
+    w.message(5, origin.view_of())
+    w.message(6, [])
+    w.message(7, provided(p.song, p.context))
+    w.string(8, me.play_id)
+    w.double(9, if p.running { 1.0 } else { 0.0 })
+    w.int64(10, p.at_ms.to_i64())
+    w.int64(11, p.ms.to_i64())
+    // Phones and computers want all three while a song is paused.
+    w.bool(12, true)
+    w.bool(13, !p.running)
+    w.bool(14, !p.running)
+    let o = proto.Writer.new()
+    o.bool(1, p.shuffle)
+    o.bool(2, p.repeat_all)
+    o.bool(3, p.repeat_one)
+    w.message(16, o.view_of())
+    let no = proto.Writer.new()
+    if p.running { no.present_string(2, "not_paused") } else { no.present_string(1, "not_playing") }
+    w.message(17, no.view_of())
+    w.message(18, [])
+    // More than 80 are too many for the web player.
+    for i in 0..std.num.min(p.next.len(), 80) { w.message(20, provided(p.next[i], p.context)) }
+    w.string(23, me.session_id)
+    w.finish()
+}
+
+priv fn me_announce(mut s: Session, reason: Reason) needs { World } fails { Error } {
+    if s.live.me.session_id.is_empty() { s.live.me.session_id = std.enc.hex_str(random(16)?) }
+    s.live.me.message_id = s.live.me.message_id.wrapping_add(1)
+    let path = "/connect-state/v1/devices/${s.device}"
+    let body = state_message(s.live.me, s.device, reason, now_ms().to_u64())
+    if reason is .Inactive {
+        path.push("/inactive?notify=false")
+        body = []
+    }
+    let answer = ask(mut s, Ask {
+        method: "PUT", path, kind: "application/x-protobuf", accept: "application/x-protobuf",
+        headers: [("X-Spotify-Connection-Id", s.live.connection.clone())], body, doing: DOING_DEVICES,
+    })?
+    // The answer is the Cluster: all devices as they are now.
+    if !answer.is_empty() {
+        s.live.cluster = read_cluster(answer)?
+        s.live.news.push(.Devices)
+    }
+}
+
+/// What another device wants, from the JSON it sends. Notes who asked, which Spotify wants to hear back.
+priv fn read_command(v: std.json.Value, mut me: Me) -> Option<Command> {
+    me.last_from = text_at(v, "sent_by_device_id")
+    me.last_id = number_at(v, "message_id").to_u32()
+    let .Some(c) = dig(v, "command") else { return .None }
+    match text_at(c, "endpoint") {
+        "pause" => .Some(.Pause),
+        "resume" => .Some(.Resume),
+        "skip_next" => .Some(.Next),
+        "skip_prev" => .Some(.Previous),
+        "seek_to" => .Some(.Seek(number_at(c, "value"))),
+        "set_shuffling_context" => .Some(.Shuffle(flag_at(c, "value"))),
+        "set_repeating_context" => .Some(.Repeat { all: flag_at(c, "value"), one: false }),
+        "set_repeating_track" => .Some(.Repeat { all: false, one: flag_at(c, "value") }),
+        "set_options" => if dig(c, "shuffling_context") is .Some(_) { .Some(.Shuffle(flag_at(c, "shuffling_context"))) } else { .Some(.Repeat { all: flag_at(c, "repeating_context"), one: flag_at(c, "repeating_track") }) },
+        "add_to_queue" => .Some(.Queue(text_at(c, "track/uri"))),
+        "play" => {
+            let songs: Vec<str> = []
+            for i in 0..count_at(c, "context/pages") { for k in 0..count_at(c, "context/pages/$i/tracks") { songs.push(text_at(c, "context/pages/$i/tracks/$k/uri")) } }
+            .Some(.Play { context: text_at(c, "context/uri"), songs, song: text_at(c, "options/skip_to/track_uri"), index: number_at(c, "options/skip_to/track_index"), at_ms: number_at(c, "options/seek_to") })
+        },
+        "transfer" => read_transfer(std.enc.base64_decode_vec(text_at(c, "data"), .Standard) ?? []) ?? .None,
+        _ => .None,
+    }
+}
+
+/// TransferState: play on here what played there.
+priv fn read_transfer(b: [u8]) -> Option<Command> fails { Error } {
+    let play = deep(b, [2], DOING_DEVICES)?
+    let track = deep(play, [5], DOING_DEVICES)?
+    let song = words(deep(track, [1], DOING_DEVICES)?)
+    if song.is_empty() {
+        if Id.from_bytes(deep(track, [3], DOING_DEVICES)?) is .Some(id) { song = (Uri { kind: .Track, id }).text() } else { return .None }
+    }
+    let at: u64 = 0
+    for p in parts(play, DOING_DEVICES)? { if p.n == 2 { at = p.value } }
+    .Some(.Play { context: words(deep(b, [3, 2, 1], DOING_DEVICES)?), songs: [], song, index: 0, at_ms: at })
+}
+
+/// Moves what plays to another device, or to this one. Spotify reads the same name twice as "from whichever plays".
+pub fn Session.transfer(mut s: Session, to: str) needs { World } fails { Error } {
+    steer(mut s, "POST", "/connect-state/v1/connect/transfer/from/$to/to/$to", "")?
+}
+
+/// Tells another device what to do.
+pub fn Session.tell_device(mut s: Session, to: str, c: Command) needs { World } fails { Error } {
+    if c is .Volume(percent) {
+        steer(mut s, "PUT", "/connect-state/v1/connect/volume/from/${s.device}/to/$to", "{\"volume\":${std.num.min(percent, 100) * 65_535 / 100}}")?
+        return
+    }
+    let words = match c {
+        .Pause => "\"endpoint\":\"pause\"",
+        .Resume => "\"endpoint\":\"resume\"",
+        .Next => "\"endpoint\":\"skip_next\"",
+        .Previous => "\"endpoint\":\"skip_prev\"",
+        .Seek(ms) => "\"endpoint\":\"seek_to\",\"value\":$ms,\"position\":$ms",
+        .Shuffle(on) => "\"endpoint\":\"set_shuffling_context\",\"value\":$on",
+        .Repeat { all, one } => "\"endpoint\":\"set_options\",\"repeating_context\":$all,\"repeating_track\":$one",
+        .Queue(uri) => "\"endpoint\":\"add_to_queue\",\"track\":{\"uri\":${quoted(uri)}}",
+        .Volume(_) => "",
+        .Play { context, songs, song, index, at_ms } => {
+            // A list without an address must not have an empty one: librespot, for one, would look for that.
+            let where = if context.is_empty() {
+                "{\"pages\":[{\"tracks\":[${std.text.join(["{\"uri\":${quoted(u)}}" for u in songs], ",")}]}],\"metadata\":{}}"
+            } else { "{\"uri\":${quoted(context)},\"url\":${quoted("context://$context")},\"metadata\":{}}" }
+            let skip = if !song.is_empty() { "\"track_uri\":${quoted(song)}" } else if index > 0 { "\"track_index\":$index" } else { "" }
+            "\"endpoint\":\"play\",\"context\":$where,\"play_origin\":{\"feature_identifier\":\"blood-music\"},\"options\":{\"license\":\"on-demand\",\"skip_to\":{$skip},\"player_options_override\":{}${if at_ms > 0 { ",\"seek_to\":$at_ms" } else { "" }}}"
+        },
+    }
+    // librespot drops a command without these.
+    let log = "\"logging_params\":{\"command_id\":\"${std.enc.hex_str(random(16)?)}\",\"device_identifier\":${quoted(s.device)},\"command_initiated_time\":${now_ms()},\"interaction_ids\":[],\"page_instance_ids\":[]}"
+    steer(mut s, "POST", "/connect-state/v1/player/command/from/${s.device}/to/$to", "{\"command\":{$words,$log}}")?
+}
+
+/// A wish to a device is sent once: "next" twice would be two songs.
+priv fn steer(mut s: Session, method: str, path: str, body: str) needs { World } fails { Error } {
+    match tell(mut s, Ask { method: method.clone(), path: path.clone(), kind: if body.is_empty() { "" } else { "application/json" }, body: std.bytes.of_str(body), extras: false, doing: DOING_DEVICES })? {
+        .Done(_) => {},
+        .Unsure(e) => fail e.clone(),
+    }
+}

@@ -1,0 +1,206 @@
+/// What the person saved: Liked Songs, albums, artists, shows and episodes. Spotify keeps them in sets.
+namespace librespot
+
+priv const DOING_SAVED: str = "reading what you saved"
+priv const COLLECTION: str = "application/vnd.collection-v2.spotify.proto"
+
+/// The set that holds things of a kind; songs and albums share one.
+priv fn set_of(k: Kind) -> str {
+    match k { .Track | .Album => "collection", .Artist => "artist", .Show => "show", .Episode => "listenlater", .Playlist => "" }
+}
+
+/// Everything of one kind that is saved, the newest first: songs (Liked Songs), albums, artists, shows, episodes.
+pub fn Session.saved(mut s: Session, kind: Kind) -> Vec<Row> needs { World } fails { Error } {
+    if kind is .Playlist { return [Row { uri: p.uri.text() } for p in s.playlists()?] }
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            return if way is .WebApi { web_saved(mut s, kind)? } else { client_saved(mut s, kind)? }
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+/// Liked Songs, the newest first.
+pub fn Session.liked(mut s: Session) -> Vec<Row> needs { World } fails { Error } { s.saved(.Track)? }
+
+priv fn client_saved(mut s: Session, kind: Kind) -> Vec<Row> needs { World } fails { Error } {
+    let want = "spotify:${kind.word()}:"
+    [r.clone() for r in read_set(mut s, set_of(kind))? if r.uri.starts_with(want)]
+}
+
+/// One of Spotify's sets, the newest first.
+priv fn read_set(mut s: Session, set: str) -> Vec<Row> needs { World } fails { Error } {
+    let out: Vec<Row> = []
+    let page = ""
+    // Far more pages than anyone has, so a server that repeats itself ends too.
+    for _ in 0u64..1000 {
+        let w = proto.Writer.new()
+        w.string(1, s.account.user)
+        w.string(2, set)
+        w.string(3, page)
+        w.int32(4, 500)
+        let body = ask(mut s, Ask { method: "POST", path: "/collection/v2/paging", accept: COLLECTION, kind: COLLECTION, body: w.finish(), doing: DOING_SAVED })?
+        let before = page
+        page = ""
+        for p in parts(body, DOING_SAVED)? {
+            let b = cut(body, p)
+            if p.n == 2 { page = words(b) }
+            if p.n == 1 {
+                let r = Row { uri: "" }
+                let gone = false
+                for q in parts(b, DOING_SAVED)? {
+                    if q.n == 1 { r.uri = words(cut(b, q)) }
+                    if q.n == 2 { r.added_ms = q.value.to_i64() * 1000 }
+                    if q.n == 3 { gone = q.value != 0 }
+                }
+                if !gone { out.push(move r) }
+            }
+        }
+        if page.is_empty() || page == before { break }
+    }
+    out.sort_by { a, b => b.added_ms.cmp(a.added_ms) }
+    out
+}
+
+/// Whether each of `uris` is saved, liked or followed.
+pub fn Session.is_saved(mut s: Session, uris: Vec<Uri>) -> Vec<bool> needs { World } fails { Error } {
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            return if way is .WebApi { web_contains(mut s, uris)? } else { client_contains(mut s, uris)? }
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn client_contains(mut s: Session, uris: Vec<Uri>) -> Vec<bool> needs { World } fails { Error } {
+    let out: Vec<bool> = [false for _ in uris]
+    if has_kind(uris, .Playlist) {
+        let (all, _) = root_list(mut s)?
+        let have: Set<str> = Set.new()
+        for r in all.rows { have.insert(r.uri.clone()) }
+        for i in 0..uris.len() { if uris[i].kind is .Playlist { out[i] = have.contains(uris[i].text()) } }
+    }
+    for set in ["collection", "artist", "show", "listenlater"] {
+        let which = [i for i in 0..uris.len() if set_of(uris[i].kind) == set]
+        let at: u64 = 0
+        while at < which.len() {
+            let to = std.num.min(at + 100, which.len())
+            // ContainsRequest
+            let w = proto.Writer.new()
+            w.string(1, s.account.user)
+            w.string(2, set)
+            for i in at..to {
+                let item = proto.Writer.new()
+                item.string(1, uris[which[i]].text())
+                w.message(3, item.view_of())
+            }
+            let body = ask(mut s, Ask { method: "POST", path: "/collection/v2/contains", accept: COLLECTION, kind: COLLECTION, body: w.finish(), doing: DOING_SAVED })?
+            // Spotify writes the answers one by one or packed together; both occur.
+            let yes: Vec<bool> = []
+            for p in parts(body, DOING_SAVED)? {
+                if p.n != 1 { continue }
+                if p.to == p.from { yes.push(p.value != 0) } else { for b in cut(body, p) { yes.push(b != 0) } }
+            }
+            if yes.len() != to - at { fail .Garbled { doing: DOING_SAVED, why: "${yes.len()} answers to ${to - at} questions" } }
+            for i in at..to { out[which[i]] = yes[i - at] }
+            at = to
+        }
+    }
+    out
+}
+
+priv fn has_kind(uris: Vec<Uri>, k: Kind) -> bool {
+    for u in uris { if u.kind == k { return true } }
+    false
+}
+
+/// Likes, saves or follows songs, albums, artists, shows, episodes and playlists.
+/// The answer undoes it: only what was not saved before is taken out again.
+pub fn Session.save(mut s: Session, uris: Vec<Uri>) -> Undo needs { World } fails { Error } {
+    let known = s.is_saved(uris)?
+    let fresh = [Row { uri: uris[i].text() } for i in 0..uris.len() if !known[i]]
+    set_saved(mut s, fresh, true)?
+    .Unsave(fresh)
+}
+
+/// The opposite. The answer undoes it, with the days on which things were saved.
+pub fn Session.unsave(mut s: Session, uris: Vec<Uri>) -> Undo needs { World } fails { Error } {
+    let gone: Vec<Row> = []
+    let lists: Vec<Uri> = []
+    let left: Vec<Uri> = []
+    for u in uris { if u.kind is .Playlist { lists.push(u) } else { left.push(u) } }
+    for kind in [Kind.Track, Kind.Album, Kind.Artist, Kind.Show, Kind.Episode] {
+        let ours = [u.text() for u in left if u.kind == kind]
+        if ours.is_empty() { continue }
+        for r in s.saved(kind)? { if ours.contains(r.uri) { gone.push(r.clone()) } }
+    }
+    set_saved(mut s, gone, false)?
+    if lists.is_empty() { return .Save(gone) }
+    let back: Vec<Undo> = [.Save(gone)]
+    for u in lists { back.push(unfollow_playlist(mut s, u)?) }
+    .All(back)
+}
+
+/// Writes the state each thing ends in, so asking twice does no harm. `added_ms` of 0 is now.
+priv fn set_saved(mut s: Session, rows: Vec<Row>, on: bool) needs { World } fails { Error } {
+    if rows.is_empty() { return }
+    let lists = [r.clone() for r in rows if r.uri.starts_with("spotify:playlist:")]
+    for r in lists {
+        if on { let _ = follow_playlist(mut s, Uri.parse(r.uri)?, .None)? } else { let _ = unfollow_playlist(mut s, Uri.parse(r.uri)?)? }
+    }
+    let rest = [r.clone() for r in rows if !r.uri.starts_with("spotify:playlist:")]
+    if rest.is_empty() { return }
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            if way is .WebApi { web_set_saved(mut s, [r.uri.clone() for r in rest], on)? } else { client_set_saved(mut s, rest, on)? }
+            return
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn saved_message(user: str, set: str, rows: [Row], on: bool, now: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, user)
+    w.string(2, set)
+    for r in rows {
+        let item = proto.Writer.new()
+        item.string(1, r.uri)
+        if on { item.int64(2, if r.added_ms > 0 { r.added_ms / 1000 } else { now }) } else { item.bool(3, true) }
+        w.message(3, item.view_of())
+    }
+    w.finish()
+}
+
+priv fn client_set_saved(mut s: Session, rows: Vec<Row>, on: bool) needs { World } fails { Error } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    for set in ["collection", "artist", "show", "listenlater"] {
+        let ours: Vec<Row> = []
+        for r in rows {
+            let u = Uri.parse(r.uri)?
+            if set_of(u.kind) == set { ours.push(r.clone()) }
+        }
+        let at: u64 = 0
+        while at < ours.len() {
+            let to = std.num.min(at + 100, ours.len())
+            let body = saved_message(s.account.user, set, ours.view_of()[at..to], on, now)
+            let _ = ask(mut s, Ask { method: "POST", path: "/collection/v2/write", accept: COLLECTION, kind: COLLECTION, body, doing: if on { "saving" } else { "taking out of your library" } })?
+            at = to
+        }
+    }
+}

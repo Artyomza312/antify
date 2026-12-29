@@ -1,0 +1,543 @@
+/// `spot`: Spotify from the command line.
+namespace librespot.spot
+
+priv const HELP: str = """
+    spot: Spotify from the command line. Needs Spotify Premium.
+
+      spot login                     sign in on Spotify's own page in your browser, once
+      spot status                    who is signed in, and whether Spotify answers
+      spot check                     whether this Mac reaches Spotify; needs no sign-in
+      spot logout                    forget the sign-in on this Mac
+
+      spot track SONG                what Spotify knows about a song or an episode
+      spot get SONG [-o FILE]        save a song as an Ogg Vorbis file
+      spot lyrics SONG               its words, with their times
+
+      spot playlists                 the playlists in your library
+      spot playlist PLAYLIST         the songs of a playlist, numbered
+      spot liked                     your Liked Songs, the newest first
+      spot saved albums              what else you saved: albums, artists, shows or episodes
+      spot search WORDS..            find songs, albums, artists, playlists, shows and episodes
+      spot album ALBUM               its songs
+      spot artist ARTIST             popular songs, releases, artists like this one
+      spot show SHOW                 its newest episodes
+      spot radio THING               songs like a song, album, artist or playlist
+      spot home                      made for you, new releases, recently played
+
+      spot new NAME                  make a playlist; private unless --public
+      spot add PLAYLIST SONG..       at the end, or before row --at N
+      spot remove PLAYLIST ROW..     exactly these rows: 4 or 10-12
+      spot move PLAYLIST ROW.. --at N     to before row N
+      spot rename PLAYLIST NAME
+      spot describe PLAYLIST WORDS   the words under the name
+      spot public PLAYLIST yes|no    who may see it
+      spot delete PLAYLIST           take it out of your library
+      spot like SONG..               and `unlike`
+      spot follow THING..            a playlist, artist, album or show; and `unfollow`
+
+      spot app CLIENT_ID             use your own Spotify app too (optional); `spot app forget`
+      spot selftest                  try all of this on your account: it makes a playlist of its own, likes and
+                                     unlikes one song, and puts everything back; `selftest rename` tries just
+                                     names and words, `library` pins and order, `folder` folders; `reading`
+                                     changes nothing
+
+    Things are links (https://open.spotify.com/track/..) or addresses (spotify:track:..); a playlist of yours may be
+    called by its name.
+
+      -o, --output FILE              where `get` writes; "Artist - Title.ogg" here if you leave it out
+      -q, --quality 96|160|320       the quality `get` asks for, in kbit/s; 320 if you leave it out
+          --no-browser               `login` and `app` only show the link
+          --at N                     the row that `add` and `move` put things before
+          --public                   `new` makes it for all to see
+      -y, --yes                      `delete` and `unfollow` do not ask first
+      -v, --verbose                  tell every step; no passwords, tokens or keys appear in it
+      -h, --help                     this text
+
+    The sign-in lies in your Keychain as "Blood music". macOS may ask whether spot may read it after spot was
+    built again; "Always Allow" is right then. If something fails, run it once more with -v.
+
+    Your own app adds an official second way, for when the first is slow or closed. Make one at
+    https://developer.spotify.com/dashboard with the redirect address http://127.0.0.1:8989/login and "Web API"
+    ticked, or take the Client ID of the one you made for Spotifast.
+    """
+
+priv const SAVED_NAMES: [str; 4] = ["albums", "artists", "shows", "episodes"]
+
+priv struct Order {
+    priv verb: str = ""
+    priv words: Vec<str> = []
+    priv output: str = ""
+    priv quality: librespot.Quality = .High
+    priv browser: bool = true
+    priv verbose: bool = false
+    priv at: Option<u64> = .None
+    priv public: bool = false
+    priv yes: bool = false
+    priv help: bool = false
+}
+
+priv struct Usage { why: str }
+
+priv fn read_order(args: Vec<str>) -> Order fails { Usage } {
+    let o = Order {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-h" | "--help" | "help" => { o.help = true },
+            "-v" | "--verbose" => { o.verbose = true },
+            "--no-browser" => { o.browser = false },
+            "--public" => { o.public = true },
+            "-y" | "--yes" => { o.yes = true },
+            "--at" => {
+                if i == args.len() { fail Usage { why: "$a needs a value" } }
+                let n = std.num.parse_u64(args[i]) ?? 0
+                if n == 0 { fail Usage { why: "--at takes the number of a row, from 1 on" } }
+                o.at = .Some(n - 1)
+                i += 1
+            },
+            "-o" | "--output" | "-q" | "--quality" => {
+                if i == args.len() { fail Usage { why: "$a needs a value" } }
+                let v = args[i].clone()
+                i += 1
+                if a == "-o" || a == "--output" {
+                    o.output = v
+                } else {
+                    o.quality = match v { "96" => .Low, "160" => .Normal, "320" => .High, _ => fail Usage { why: "the quality is 96, 160 or 320" } }
+                }
+            },
+            _ => {
+                if a.starts_with("-") { fail Usage { why: "there is no option $a" } }
+                if o.verb.is_empty() { o.verb = a } else { o.words.push(a) }
+            },
+        }
+    }
+    o
+}
+
+/// Runs one command; the exit status. `config` and the layers around it are what a test changes.
+pub fn run(args: Vec<str>, move config: librespot.Config) -> u8 needs { librespot.World, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    try {
+        let o = read_order(args)?
+        if o.help || o.verb.is_empty() {
+            say(HELP)?
+            return if o.help { 0 } else { 2 }
+        }
+        obey(o, move config)?
+        0
+    } catch {
+        Usage { why } => {
+            std.sys.Stdio.eprintln("spot: $why. See `spot --help`.")
+            2
+        },
+        std.sys.IoError { kind, path } => {
+            if kind is .BrokenPipe { return 0 }
+            std.sys.Stdio.eprintln("spot: $path: ${kind.message()}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("spot: ${e.message()}")
+            1
+        },
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn one(o: Order, what: str) -> librespot.Uri fails { Usage, librespot.Error } {
+    if o.words.len() != 1 { fail Usage { why: "`${o.verb}` takes one $what" } }
+    librespot.Uri.parse(o.words[0])?
+}
+
+priv fn none(o: Order) fails { Usage } {
+    if !o.words.is_empty() { fail Usage { why: "`${o.verb}` takes nothing more" } }
+}
+
+priv fn obey(o: Order, move config: librespot.Config) needs { librespot.World, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { Usage, std.sys.IoError, librespot.Error } {
+    // What is wrong with the words is said before anything is asked of Spotify.
+    match o.verb {
+        "login" => {
+            none(o)?
+            return login(o, move config)?
+        },
+        "logout" => {
+            none(o)?
+            librespot.sign_out()?
+            return say("Signed out. To end it at Spotify too: https://www.spotify.com/account/apps/")?
+        },
+        "check" => {
+            none(o)?
+            let r = librespot.check_reach(config)?
+            return say("Spotify answers: ${r.point} proved itself, and a client token came (${r.token_bytes} bytes, good for ${r.token_lasts / 60} minutes).")?
+        },
+        "track" | "get" | "lyrics" => {
+            let u = one(o, "song")?
+            if !(u.kind is .Track | .Episode) { fail Usage { why: "that is not a song but ${u.kind.word()}" } }
+        },
+        "playlist" => {
+            if o.words.len() != 1 { fail Usage { why: "`playlist` takes one playlist" } }
+            let u: Result<librespot.Uri, librespot.Error> = try librespot.Uri.parse(o.words[0])
+            if u is .Ok(x) { if !(x.kind is .Playlist) { fail Usage { why: "that is not a playlist but ${x.kind.word()}" } } }
+        },
+        "search" => if o.words.is_empty() { fail Usage { why: "`search` needs words" } },
+        "selftest" => if o.words.len() > 1 || (o.words.len() == 1 && !is_one(["rename", "reading", "library", "folder"], o.words[0])) { fail Usage { why: "`selftest` takes nothing, or one of rename, reading, library, folder" } },
+        "status" | "liked" | "playlists" | "home" => none(o)?,
+        "album" => one_of(o, .Album)?,
+        "artist" => one_of(o, .Artist)?,
+        "show" => one_of(o, .Show)?,
+        "radio" => { let _ = one(o, "thing")? },
+        "saved" => if o.words.len() != 1 || !is_one(SAVED_NAMES, o.words[0]) { fail Usage { why: "`saved` takes one of albums, artists, shows, episodes" } },
+        "new" => if o.words.is_empty() { fail Usage { why: "`new` needs a name" } },
+        "delete" => if o.words.len() != 1 { fail Usage { why: "`delete` takes one playlist" } },
+        "add" | "remove" | "move" | "rename" | "describe" => if o.words.len() < 2 { fail Usage { why: "`${o.verb}` takes a playlist and what to do with it" } },
+        "public" => if o.words.len() != 2 || !(o.words[1] == "yes" || o.words[1] == "no") { fail Usage { why: "`public` takes a playlist and yes or no" } },
+        "like" | "unlike" | "follow" | "unfollow" => {
+            if o.words.is_empty() { fail Usage { why: "`${o.verb}` needs something" } }
+            for w in o.words { let _ = librespot.Uri.parse(w)? }
+        },
+        "app" => if o.words.len() != 1 || !(o.words[0] == "forget" || librespot.is_client_id(o.words[0])) { fail Usage { why: "`app` takes a Client ID, 32 digits and letters from a to f, or `forget`" } },
+        _ => fail Usage { why: "there is no command `${o.verb}`" },
+    }
+    let s = librespot.Session.open(move config)?
+    try {
+        if o.verb == "app" { own_app(o, mut s)? } else { serve(o, mut s)? }
+        s.close()
+    } catch { e => {
+        s.close()
+        fail e
+    } }
+}
+
+priv fn is_one(all: [str], w: str) -> bool {
+    for a in all { if a == w { return true } }
+    false
+}
+
+priv fn one_of(o: Order, k: librespot.Kind) fails { Usage, librespot.Error } {
+    let u = one(o, k.word())?
+    if u.kind != k { fail Usage { why: "that is not a ${k.word()} but ${u.kind.word()}" } }
+}
+
+/// Shows Spotify's page; whether a browser came up.
+priv fn show_page(o: Order, url: str) needs { std.sys.Stdio, std.sys.Process } {
+    let shown = false
+    if o.browser {
+        let c = std.sys.command("/usr/bin/open")
+        std.sys.arg(mut c, url)
+        shown = try {
+            std.sys.Process.run(c)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } | std.sys.IoError { .. } => false,
+        }
+    }
+    say(if shown { "Your browser shows Spotify's page. If it does not, open this link:\n\n$url\n" } else { "Open this link in a browser on this Mac:\n\n$url\n" }) ?? ()
+}
+
+priv fn own_app(o: Order, mut s: librespot.Session) needs { librespot.World, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, librespot.Error } {
+    if o.words[0] == "forget" {
+        s.drop_app()?
+        return say("Forgotten. Everything goes the first way again.")?
+    }
+    let b = librespot.BrowserLogin.for_app(o.words[0])?
+    show_page(o, b.url)
+    say("(If the page says INVALID_CLIENT, your app lacks the redirect address ${librespot.APP_RETURN}.)\n") ?? ()
+    s.take_app(move b)?
+    say("Your app is set up. `spot selftest` tries both ways.")?
+}
+
+priv fn login(o: Order, move config: librespot.Config) needs { librespot.World, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, librespot.Error } {
+    let b = librespot.BrowserLogin.begin()?
+    show_page(o, b.url)
+    let token = b.wait()?
+    say("Spotify agreed. Connecting..") ?? ()
+    let s = librespot.Session.first(token, move config)?
+    let a = s.account()
+    s.close()
+    say("Signed in as ${a.user} (${a.plan}, ${a.country}). Try: spot search never gonna give you up")?
+}
+
+priv fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    let two = if s % 60 < 10 { "0" } else { "" }
+    "${s / 60}:$two${s % 60}"
+}
+
+priv fn line_of(t: librespot.Track) -> str {
+    let note = if t.blocked is .Some(why) { if t.others.is_empty() { "  ($why)" } else { "" } } else { "" }
+    "${t.uri}  ${t.artist_line()} - ${t.name}  ${clock(t.ms)}$note"
+}
+
+/// Rows with their songs' names, in their order.
+priv fn list_rows(mut s: librespot.Session, rows: Vec<librespot.Row>) needs { librespot.World, std.sys.Stdio } fails { std.sys.IoError, librespot.Error } {
+    let uris = librespot.playable(rows)
+    let found = s.tracks(uris)?
+    let next: u64 = 0
+    for i in 0..rows.len() {
+        let text = rows[i].uri.clone()
+        if next < uris.len() && uris[next].text() == rows[i].uri {
+            text = if found[next] is .Some(t) { line_of(t) } else { "$text  (Spotify does not have it any more)" }
+            next += 1
+        }
+        say("${i + 1}. $text")?
+    }
+}
+
+priv fn serve(o: Order, mut s: librespot.Session) needs { librespot.World, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, librespot.Error } {
+    match o.verb {
+        "status" => {
+            let a = s.account()
+            say("Signed in as ${a.user}: ${a.plan}, ${a.country}. Spotify answers.")?
+            say(if s.app() is .Some(id) { "Your own app: $id" } else { "No app of your own (optional; see `spot app` in --help)." })?
+        },
+        "track" => {
+            let t = s.track(librespot.Uri.parse(o.words[0])?)?
+            say("${t.name}\nby        ${t.artist_line()}\non        ${t.album}\nlength    ${clock(t.ms)}\naddress   ${t.uri}")?
+            if !t.isrc.is_empty() { say("ISRC      ${t.isrc}")? }
+            let kinds: Vec<str> = []
+            for f in t.files {
+                if f.format < 3 { kinds.push(match f.format { 0 => "96", 1 => "160", _ => "320" }) }
+            }
+            if !kinds.is_empty() { say("Vorbis    ${std.text.join(kinds, ", ")} kbit/s")? }
+            if t.covers.get_view(0) is .Some(_) { say("cover     ${t.covers[t.covers.len() - 1].url}")? }
+            if t.blocked is .Some(why) { say("note      not playable here: $why${if t.others.is_empty() { "" } else { "; `get` tries ${t.others.len()} other releases of it" }}")? }
+        },
+        "get" => get(o, mut s)?,
+        "lyrics" => {
+            let u = librespot.Uri.parse(o.words[0])?
+            let .Some(l) = s.lyrics(u)? else { fail .NotFound { what: "words for this song" } }
+            for v in l.lines { say(if l.timed { "${clock(v.ms)}  ${v.words}" } else { v.words.clone() })? }
+            if !l.source.is_empty() { say("\nWords from ${l.source}")? }
+        },
+        "playlists" => {
+            for p in s.playlists()? {
+                say("${p.uri}  ${if p.folder.is_empty() { "" } else { "${p.folder}/" }}${p.name}  (${p.length} songs, by ${p.owner})")?
+            }
+        },
+        "playlist" => {
+            let p = s.whole_playlist(playlist_of(mut s, o.words[0])?)?
+            say("${p.name}, by ${s.people([p.owner.clone()])?[0]}: ${p.total} songs")?
+            list_rows(mut s, p.rows)?
+        },
+        "liked" => {
+            let rows = s.liked()?
+            say("${rows.len()} liked songs")?
+            list_rows(mut s, rows)?
+        },
+        "search" => {
+            let f = s.find(std.text.join(o.words, " "))?
+            for t in f.songs { say(line_of(t))? }
+            for c in [("Albums", f.albums.clone()), ("Artists", f.artists.clone()), ("Playlists", f.playlists.clone()), ("Shows", f.shows.clone()), ("Episodes", f.episodes.clone())] { shelf(c.0, c.1, 8)? }
+            if f.songs.is_empty() && f.artists.is_empty() && f.playlists.is_empty() { say("Nothing found.")? }
+            if f.only_songs { say("\nOnly songs: the ways to the rest are closed just now.")? }
+        },
+        "selftest" => if !s.selftest(if o.words.is_empty() { "" } else { o.words[0] }) { fail .Garbled { doing: "testing", why: "not everything worked; the lines above say what" } },
+        _ => if !browse(o, mut s)? { edit(o, mut s)? },
+    }
+}
+
+/// A playlist by link, address or its name in the library.
+priv fn playlist_of(mut s: librespot.Session, word: str) -> librespot.Uri needs { librespot.World } fails { librespot.Error } {
+    let u: Result<librespot.Uri, librespot.Error> = try librespot.Uri.parse(word)
+    if u is .Ok(x) { if x.kind is .Playlist { return x } }
+    let same = [p.uri for p in s.playlists()? if p.name == word]
+    if same.is_empty() { fail .NotFound { what: "a playlist \"$word\" in your library" } }
+    if same.len() > 1 { fail .Refused { why: "you have ${same.len()} playlists of that name; use the link" } }
+    same[0]
+}
+
+priv fn shelf(title: str, cards: Vec<librespot.Card>, most: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if cards.is_empty() { return }
+    say("\n$title")?
+    for i in 0..std.num.min(most, cards.len()) {
+        let c = cards[i].clone()
+        say("${c.uri}  ${c.name}${if c.by.is_empty() { "" } else { " - ${c.by}" }}${if c.note.is_empty() || c.note.len() > 40 { "" } else { "  (${c.note})" }}")?
+    }
+}
+
+priv fn songs_of(mut s: librespot.Session, uris: Vec<librespot.Uri>) needs { librespot.World, std.sys.Stdio } fails { std.sys.IoError, librespot.Error } {
+    let n: u64 = 0
+    for t in s.tracks(uris)? {
+        n += 1
+        if t is .Some(x) { say("$n. ${line_of(x)}")? }
+    }
+}
+
+/// The reading commands; false when it is none of them.
+priv fn browse(o: Order, mut s: librespot.Session) -> bool needs { librespot.World, std.sys.Stdio } fails { std.sys.IoError, librespot.Error } {
+    match o.verb {
+        "album" => {
+            let a = s.album(librespot.Uri.parse(o.words[0])?)?
+            say("${a.name}, by ${std.text.join(a.artists, ", ")}: ${a.kind}, ${a.date}, ${a.label}")?
+            songs_of(mut s, a.songs)?
+        },
+        "artist" => {
+            let u = librespot.Uri.parse(o.words[0])?
+            let a = s.artist(u)?
+            say(a.name)?
+            let wide = s.banner(u)
+            if !wide.is_empty() { say("Its picture: $wide")? }
+            songs_of(mut s, a.popular)?
+            shelf("Albums", s.cards(a.albums)?, 100)?
+            shelf("Singles and EPs", s.cards(a.singles)?, 20)?
+            shelf("Compilations", s.cards(a.compilations)?, 20)?
+            shelf("Artists like this one", s.related(u) ?? [], 10)?
+        },
+        "show" => {
+            let w = s.show(librespot.Uri.parse(o.words[0])?)?
+            say("${w.name}, by ${w.by}: ${w.episodes.len()} episodes")?
+            songs_of(mut s, [w.episodes[i] for i in 0..std.num.min(30, w.episodes.len())])?
+        },
+        "radio" => {
+            let songs = s.radio(librespot.Uri.parse(o.words[0])?)?
+            songs_of(mut s, songs)?
+        },
+        "saved" => {
+            let kind: librespot.Kind = match o.words[0] { "albums" => .Album, "artists" => .Artist, "shows" => .Show, _ => .Episode }
+            let uris: Vec<librespot.Uri> = []
+            for r in s.saved(kind)? { uris.push(librespot.Uri.parse(r.uri)?) }
+            shelf("${uris.len()} ${o.words[0]}", s.cards(uris)?, std.u64.MAX)?
+        },
+        "home" => {
+            shelf("Made for you", s.made_for_you()?, 30)?
+            shelf("New releases", s.new_releases()?, 20)?
+            let uris: Vec<librespot.Uri> = []
+            for r in s.recently_played()? { if !uris.contains(r.uri) { uris.push(r.uri) } }
+            shelf("Recently played", s.cards(uris)?, 20)?
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// "4" and "10-12" as indexes, from 0 on.
+priv fn rows_of(words: [str]) -> Vec<u64> fails { librespot.Error } {
+    let out: Vec<u64> = []
+    for w in words {
+        let dash = w.find("-") ?? w.len()
+        let from = std.num.parse_u64(w[0..dash]) ?? 0
+        let to = if dash == w.len() { from } else { std.num.parse_u64(w[dash + 1..]) ?? 0 }
+        if from == 0 || to < from { fail .Refused { why: "\"$w\" is no row; write 4 or 10-12" } }
+        for i in from - 1..to { if !out.contains(i) { out.push(i) } }
+    }
+    out
+}
+
+/// Asks on the terminal; only "y" and "yes" are a yes.
+priv fn sure(o: Order, what: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.yes { return true }
+    std.sys.Stdio.write_out("$what? [y/N] ")?
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut b)?
+    let answer = (b.to_str() ?? "").trim()
+    if answer == "y" || answer == "yes" { return true }
+    say("Left as it is.")?
+    false
+}
+
+/// The changing commands.
+priv fn edit(o: Order, mut s: librespot.Session) needs { librespot.World, std.sys.Stdio } fails { std.sys.IoError, librespot.Error } {
+    match o.verb {
+        "new" => {
+            let name = std.text.join(o.words, " ")
+            let (p, _) = s.new_playlist(name, "", o.public)?
+            return say("Made \"${p.name}\": ${p.uri}")?
+        },
+        "like" | "follow" => {
+            let uris = [librespot.Uri.parse(w)? for w in o.words]
+            let _ = s.save(uris)?
+            return say("Done.")?
+        },
+        "unlike" | "unfollow" => {
+            let uris = [librespot.Uri.parse(w)? for w in o.words]
+            if o.verb == "unfollow" {
+                let names = [c.name.clone() for c in s.cards(uris)?]
+                if !sure(o, "Unfollow ${std.text.join(names, ", ")}")? { return }
+            }
+            let _ = s.unsave(uris)?
+            return say("Done.")?
+        },
+        _ => {},
+    }
+    let uri = playlist_of(mut s, o.words[0])?
+    if o.verb == "public" {
+        let _ = s.set_public(uri, o.words[1] == "yes")?
+        return say("Done.")?
+    }
+    let p = s.whole_playlist(uri)?
+    let rest = o.words.slice(1, o.words.len())
+    match o.verb {
+        "add" => {
+            // Local files have addresses that only a playlist knows.
+            let songs = [if w.starts_with("spotify:local:") { w.clone() } else { librespot.Uri.parse(w)?.text() } for w in rest]
+            let _ = s.add(mut p, songs, o.at)?
+        },
+        "remove" => { let _ = s.remove(mut p, rows_of(rest)?)? },
+        "move" => { let _ = s.move_rows(mut p, rows_of(rest)?, o.at ?? p.rows.len())? },
+        "rename" => { let _ = s.rename(mut p, std.text.join(rest, " "))? },
+        "describe" => { let _ = s.describe(mut p, std.text.join(rest, " "))? },
+        "delete" => {
+            if !sure(o, "Take \"${p.name}\" (${p.total} songs) out of your library")? { return }
+            let _ = s.unfollow(uri)?
+            return say("Done. The songs are still at ${p.uri}; `spot follow` brings it back.")?
+        },
+        _ => {},
+    }
+    say("Done. \"${p.name}\" has ${p.total} songs.")?
+}
+
+/// A file's name from the song's: no slashes, no dot in front.
+priv fn file_name(t: librespot.Track) -> str {
+    let name = "${t.artist_line()} - ${t.name}".replace("/", "-").replace(":", "-").replace("\n", " ")
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == '.' { from += 1 }
+    // 200 bytes leave room for the ending; file names have 255.
+    let to = name.floor_char_boundary(std.num.min(name.len(), 200))
+    "${name[std.num.min(from, to)..to]}.ogg"
+}
+
+priv fn get(o: Order, mut s: librespot.Session) needs { librespot.World, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, librespot.Error } {
+    let g = s.song(librespot.Uri.parse(o.words[0])?, o.quality)?
+    g.read_ahead(std.u64.MAX)
+    let all: Vec<u8> = Vec.with_capacity(g.len())
+    let piece: Vec<u8> = Vec.filled(65_536, 0)
+    let told: u64 = 0
+    let renewals: u64 = 0
+    std.sys.Stdio.eprintln("${g.track.artist_line()} - ${g.track.name}, ${g.kbits} kbit/s, ${g.len() / 1000} KB")
+    try {
+        while true {
+            let got: librespot.Read = try { g.read(mut piece)? } catch { e => {
+                renewals += 1
+                if renewals > 2 { fail e }
+                s.renew(mut g)?
+                .Waiting
+            } }
+            match got {
+                .Bytes(n) => all.push_bytes(piece.view_of()[0..n]),
+                .Waiting => g.wait(1000),
+                .End => break,
+            }
+            let done = 100 * all.len() / g.len()
+            if done >= told + 20 && done < 100 {
+                told = done
+                std.sys.Stdio.eprintln("$done%")
+            }
+        }
+    } catch { e => {
+        g.close()
+        fail e
+    } }
+    let path = if o.output.is_empty() { file_name(g.track) } else { o.output.clone() }
+    g.close()
+    std.sys.Fs.write(path, all)?
+    say(path)?
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    let loud = args.contains("-v") || args.contains("--verbose")
+    provide { std.sys.Host, librespot.MacCalls, librespot.Web.Mac, librespot.Vault.Mac("Blood music", false), librespot.Disk.None, librespot.Journal.Stderr(loud) } {
+        run(args, librespot.Config {})
+    }
+}

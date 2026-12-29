@@ -1,0 +1,299 @@
+/// A song's file on the disk, sealed as Spotify sends it; its key is never there. It comes piece by piece, in any order,
+/// and each piece has a mark with its length and checksum, written after it: what was cut short or damaged is not used.
+///
+/// The file: "BMSONG1\n", the song's size, and a checksum of both; from byte 4096 on the marks, 8 bytes each; then, on the
+/// next multiple of 4096, the pieces at their places.
+namespace librespot
+
+priv const MAGIC: str = "BMSONG1\n"
+priv const MARKS_AT: u64 = 4096
+/// Of a song that nobody has read yet only its first megabyte is fetched.
+priv const BEGINNING: u64 = 16
+/// Between two loads for the disk: less than 2 MB a second.
+priv const FILL_PAUSE: u64 = 150_000_000
+
+priv fn has_mark(g: Song, i: u64) -> bool { i < g.marks.len() && g.marks[i] != 0 }
+priv fn piece_len(g: Song, i: u64) -> u64 { std.num.min(PIECE, g.size - i * PIECE) }
+priv fn count_pieces(size: u64) -> u64 { (size + PIECE - 1) / PIECE }
+priv fn piece_place(g: Song, i: u64) -> u64 { MARKS_AT + (8 * g.marks.len() + 4095) / 4096 * 4096 + i * PIECE }
+priv fn mark_of(sealed: [u8]) -> u64 { (1 << 63) | (sealed.len() << 32) | std.hash.crc32(sealed).to_u64() }
+
+priv fn file_head(size: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str(MAGIC))
+    b.push_u64_be(size)
+    let sum = std.hash.crc32(b.view_of())
+    b.push_u32_be(sum)
+    b.into_vec()
+}
+
+/// The size of the song that a file is for, 0 when that can not be read.
+priv fn size_in(head: [u8]) -> u64 {
+    if head.len() != 20 { return 0 }
+    let size = std.bytes.load_u64_be(head, 8)
+    if size > OWN_HEADER + 4 && size < 2_000_000_000 && std.bytes.eq(file_head(size), head) { size } else { 0 }
+}
+
+/// The size of the song a file is for, 0 when it can not be read, and the marks of its pieces, 0 for those that lack.
+priv fn read_marks(h: u64) -> (u64, Vec<u64>) needs { Disk } {
+    let head: [u8; 20] = [0; 20]
+    let size = if Disk.get(h, 0, mut head) { size_in(head) } else { 0 }
+    let out: Vec<u64> = [0 for _ in 0..count_pieces(size)]
+    // A file without any piece yet ends before its marks do.
+    let there = Disk.length(h)
+    if size == 0 || there <= MARKS_AT { return (size, out) }
+    let marks: Vec<u8> = Vec.filled(std.num.min(8 * out.len(), (there - MARKS_AT) / 8 * 8), 0)
+    if !Disk.get(h, MARKS_AT, mut marks) { return (size, out) }
+    for i in 0..marks.len() / 8 {
+        let m = std.bytes.load_u64_le(marks, 8 * i)
+        if m >> 32 == (1 << 31) | std.num.min(PIECE, size - i * PIECE) { out[i] = m }
+    }
+    (size, out)
+}
+
+/// Whether the disk seems to have all of a file; its pieces are not looked at.
+priv fn looks_whole(file: [u8; 20]) -> bool needs { Disk } {
+    let h = Disk.open("${std.enc.hex_str(file)}.song", false)
+    if h == 0 { return false }
+    let (size, marks) = read_marks(h)
+    Disk.close(h)
+    size > 0 && !marks.contains(0)
+}
+
+/// Looks for the song's file and what is in it.
+priv fn disk_find(mut g: Song) needs { Disk, Journal } {
+    let name = "${std.enc.hex_str(g.file)}.song"
+    g.disk = Disk.open(name, false)
+    if g.disk == 0 || Disk.length(g.disk) == 0 { return }
+    let (size, marks) = read_marks(g.disk)
+    if size == 0 {
+        Journal.note("a song's file on the disk is damaged; beginning anew")
+        Disk.close(g.disk)
+        g.disk = Disk.open(name, true)
+        return
+    }
+    g.size = size
+    g.pieces = [[] for _ in 0..count_pieces(size)]
+    g.marks = marks
+    // All are looked at now, some milliseconds in all, since only now is it known whether an address is needed.
+    let room: Vec<u8> = Vec.filled(PIECE, 0)
+    for i in 0..g.marks.len() {
+        if !has_mark(g, i) { continue }
+        let n = piece_len(g, i)
+        if !Disk.get(g.disk, piece_place(g, i), mut room[0..n]) || mark_of(room.view_of()[0..n]) != g.marks[i] {
+            Journal.note("piece $i on the disk is not whole; it comes from the network again")
+            g.marks[i] = 0
+        }
+    }
+    Journal.note("${g.kept() / 1000} of ${g.size / 1000} KB are on the disk")
+}
+
+/// The song has this size: makes room for it, here and in its file.
+priv fn disk_new(mut g: Song, size: u64) needs { Disk } {
+    // The file on the disk is for another size, which can not be.
+    if g.size != 0 && g.disk != 0 {
+        Disk.close(g.disk)
+        g.disk = Disk.open("${std.enc.hex_str(g.file)}.song", true)
+    }
+    g.size = size
+    g.pieces = [[] for _ in 0..count_pieces(size)]
+    g.marks = [0 for _ in 0..count_pieces(size)]
+    g.have = []
+    if g.disk != 0 { let _ = Disk.put(g.disk, 0, file_head(size), 20, b"\0") }
+}
+
+/// Brings a piece from the disk into memory. False when it is not there, or not whole.
+priv fn disk_take(mut g: Song, i: u64) -> bool needs { Disk, Journal } {
+    let b: Vec<u8> = Vec.filled(piece_len(g, i), 0)
+    if !Disk.get(g.disk, piece_place(g, i), mut b) || mark_of(b) != g.marks[i] {
+        // It may still be on its way there.
+        if Disk.state(g.disk) is .Busy { return false }
+        Journal.note("piece $i on the disk is not whole; it comes from the network again")
+        g.marks[i] = 0
+        return false
+    }
+    g.cipher.apply(i * PIECE, mut b)
+    let n = b.len()
+    g.pieces[i] = b
+    note_span(mut g.have, i * PIECE, i * PIECE + n)
+    true
+}
+
+priv fn disk_keep(mut g: Song, i: u64, sealed: [u8]) needs { Disk } {
+    let m = mark_of(sealed)
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, m)
+    if Disk.put(g.disk, piece_place(g, i), sealed, MARKS_AT + 8 * i, bytes) { g.marks[i] = m }
+}
+
+/// Writes a piece that is whole in memory, sealed again.
+priv fn keep_from_memory(mut g: Song, i: u64) needs { Disk } {
+    if g.disk == 0 || has_mark(g, i) || i >= g.pieces.len() || g.pieces[i].is_empty() || ready_from(g, i * PIECE) < i * PIECE + piece_len(g, i) { return }
+    if Disk.state(g.disk) is .Shut { return }
+    let b = g.pieces[i].clone()
+    g.cipher.apply(i * PIECE, mut b)
+    disk_keep(mut g, i, b)
+}
+
+/// One step of fetching what the disk lacks; when the next one is due, in milliseconds, 0 for never.
+priv fn song_fill(mut g: Song) -> u64 needs { Web, Disk, Journal, std.sys.Clock } {
+    if g.disk == 0 || g.marks.is_empty() { return 0 }
+    if g.fill is .Some(l) { return fill_go_on(mut g, l) }
+    if Disk.state(g.disk) is .Shut || g.addresses.is_empty() { return 0 }
+    // From the reader on, then what lies behind.
+    let n = g.pieces.len()
+    let start = if g.begun { std.num.min(g.at / PIECE, n - 1) } else { 0 }
+    let first = n
+    let coming = false
+    for k in 0..(if g.begun { n } else { std.num.min(n, BEGINNING) }) {
+        let i = (start + k) % n
+        if has_mark(g, i) { continue }
+        keep_from_memory(mut g, i)
+        if has_mark(g, i) { continue }
+        if on_its_way(g, i) { coming = true } else {
+            first = i
+            break
+        }
+    }
+    // Done only when the last piece has reached the disk.
+    if first == n { return if coming || Disk.state(g.disk) is .Busy { 100 } else { 0 } }
+    let now = std.sys.Clock.now()
+    if now < g.fill_next { return std.num.max((g.fill_next - now) / 1_000_000, 50) }
+    if !Web.quiet() { return 100 }
+    let end = first + 1
+    while end < n && end < first + LOAD_MOST / PIECE && !has_mark(g, end) && !on_its_way(g, end) { end += 1 }
+    let (from, to) = (first * PIECE, std.num.min(end * PIECE, g.size))
+    let h = start_load(g.addresses[0], from, to, true)
+    if h == 0 { return 0 }
+    g.fill = .Some(Load { h, from, to, got: 0 })
+    g.fill_bytes = []
+    g.fill_next = now + FILL_PAUSE
+    100
+}
+
+priv fn on_its_way(g: Song, i: u64) -> bool {
+    for l in g.loads { if l.from < (i + 1) * PIECE && l.to > i * PIECE { return true } }
+    false
+}
+
+priv fn fill_go_on(mut g: Song, now: Load) -> u64 needs { Web, Disk, Journal, std.sys.Clock } {
+    let l = now
+    let going = Web.going(l.h)
+    let status = Web.status(l.h)
+    if status == 206 {
+        l.got += Web.take(l.h, mut g.fill_bytes, l.to - l.from - l.got)
+        while !g.fill_bytes.is_empty() {
+            let i = (l.from + l.got - g.fill_bytes.len()) / PIECE
+            let n = piece_len(g, i)
+            if g.fill_bytes.len() < n { break }
+            let sealed = g.fill_bytes.slice(0, n)
+            disk_keep(mut g, i, sealed)
+            g.fill_bytes.drop_front(n)
+        }
+    }
+    let whole = l.from + l.got == l.to
+    if !whole && going is .Running && (status == 0 || status == 206) {
+        g.fill = .Some(l)
+        return 100
+    }
+    let why = Web.why(l.h)
+    Web.drop(l.h)
+    g.fill = .None
+    g.fill_bytes = []
+    if whole {
+        g.fill_failures = 0
+        // The network is back, so the reader may try again too.
+        if g.broken is .Some(e) {
+            if e.is_passing() {
+                g.broken = .None
+                g.failures = 0
+                g.calm_until = 0
+            }
+        }
+        return 50
+    }
+    let e: Error = if status != 0 && status != 206 { .Http { doing: "loading the rest of the song", status } } else { .Network { doing: "loading the rest of the song", why } }
+    Journal.note(e.message())
+    g.fill_failures += 1
+    // With no other address there is nothing to do until `renew` brings one.
+    if is_dead(e) && g.addresses.len() < 2 {
+        g.addresses = []
+        return 0
+    }
+    next_address(mut g, is_dead(e))
+    let pause = std.num.min(1 << std.num.min(g.fill_failures, 5), 30)
+    g.fill_next = std.sys.Clock.now() + pause * SECOND
+    pause * 1000
+}
+
+// ---- facts
+
+/// What Spotify's catalogue said about a song, as it came, and for whom: enough to choose a file without asking again.
+/// Neither the key nor an address is in it.
+priv struct Facts {
+    priv country: str
+    priv catalogue: str
+    priv hides_explicit: bool
+    priv own: Vec<u8>
+    /// The release that plays in its stead.
+    priv other: Option<(Uri, Vec<u8>)> = .None
+}
+
+/// Rights and files change now and then.
+priv const FACTS_DAYS: i64 = 30
+
+priv fn facts_name(uri: Uri) -> str { "${std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(uri.text())))}.fact" }
+
+priv fn facts_bytes(f: Facts, day: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_uint32(1, 1)
+    w.present_int64(2, day)
+    w.present_string(3, f.country)
+    w.present_string(4, f.catalogue)
+    w.present_bool(5, f.hides_explicit)
+    w.present_bytes(6, f.own)
+    if f.other is .Some((u, b)) {
+        w.present_string(7, u.text())
+        w.present_bytes(8, b)
+    }
+    let out = w.finish()
+    let sum: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut sum, 0, std.hash.crc32(out))
+    out.push_bytes(sum)
+    out
+}
+
+priv fn facts_from(data: [u8], today: i64) -> Option<Facts> {
+    if data.len() < 8 || std.hash.crc32(data[0..data.len() - 4]) != std.bytes.load_u32_be(data, data.len() - 4) { return .None }
+    let body = data[0..data.len() - 4]
+    let f = Facts { country: "", catalogue: "", hides_explicit: false, own: [] }
+    let (form, day, other): (u64, i64, Option<Uri>) = (0, 0, .None)
+    for p in parts(body, "") ?? [] {
+        match p.n {
+            1 => { form = p.value },
+            2 => { day = p.value.to_i64() },
+            3 => { f.country = words(cut(body, p)) },
+            4 => { f.catalogue = words(cut(body, p)) },
+            5 => { f.hides_explicit = p.value != 0 },
+            6 => { f.own = owned(cut(body, p)) },
+            7 => { other = (try Uri.parse(words(cut(body, p)))).ok() },
+            8 => { if other is .Some(u) { f.other = .Some((u, owned(cut(body, p)))) } },
+            _ => {},
+        }
+    }
+    if form != 1 || f.own.is_empty() || day > today || today - day > FACTS_DAYS { .None } else { .Some(f) }
+}
+
+/// What the disk knows of a song from an earlier time, judged for the account as it is known now.
+priv fn facts_of(s: Session, uri: Uri, quality: Quality) -> Option<Opened> needs { Disk, Journal, std.sys.Clock } {
+    let .Some(f) = facts_from(Disk.note(facts_name(uri)), now_ms() / 86_400_000) else { return .None }
+    let m = market(s)
+    if !knows_account(s) { m = Market { country: f.country.clone(), catalogue: f.catalogue.clone(), hides_explicit: f.hides_explicit, now_ms: m.now_ms } }
+    try {
+        let o = choose(uri, quality, f, m)?
+        .Some(Opened { judged_for: .Some(m.country.clone()), ..o })
+    } catch { e => {
+        Journal.note("the facts on the disk do not do: ${e.message()}")
+        .None
+    } }
+}

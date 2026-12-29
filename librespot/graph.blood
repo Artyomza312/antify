@@ -1,0 +1,102 @@
+/// Named queries: Spotify's web player asks its server by a query's name and hash. The hashes change without notice,
+/// so nothing here may be the only way to something. When Spotify does not know one any more, it is left alone for
+/// the rest of the session and the caller goes another way.
+namespace librespot
+
+/// Looked up on 26 December 2026: (1) in open.spotify.com's own page, (2) in SpotifyScraper of June 2026,
+/// (3) in Spotifast of December 2026. The ones with a name are tried in this order.
+priv const QUERIES: [(str, str); 10] = [
+    ("searchDesktop", "eff59fa0a3d026b88b56fddbcf4bdfa16a186b8175a5c1a358c072e053c2e5b0"), // 2
+    ("homeSection", "eb3fba2d388cf4fc4d696b1757a58584e9538a3b515ea742e9cc9465807340be"), // 3
+    ("homeSection", "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b"), // 1
+    ("queryArtistRelated", "3d031d6cb22a2aa7c8d203d49b49df731f58b1e2799cc38d9876d58771aa66f3"), // 2 and 3
+    ("queryWhatsNewFeed", "d889c8c936ab192af8ced595427f5ba2acdf63478fdc0a181c8d477f8322630e"), // 1 and 3
+    ("queryArtistOverview", "4bc52527bb77a5f8bbb9afe491e9aa725698d29ab73bff58d49169ee29800167"), // 3
+    ("libraryV3", "83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c"), // 1
+    ("pinLibraryItem", "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"), // 1
+    ("unpinLibraryItem", "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"), // 1
+    ("queryArtistOverview", "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7"), // 1
+]
+
+/// Asks the query `name`; `variables` is JSON.
+priv fn graph(mut s: Session, name: str, variables: str, doing: str) -> std.json.Value needs { World } fails { Error } {
+    let last: Error = .Garbled { doing: doing.clone(), why: "Spotify does not know our question any more" }
+    for q in QUERIES {
+        let (its, hash) = q
+        if its != name || s.lost_queries.contains(hash) { continue }
+        let renewed = false
+        for _ in 0u64..3 {
+            rest_or_fail(s.graph_calm)?
+            let headers: Vec<(str, str)> = [("User-Agent", USER_AGENT), ("Content-Type", "application/json"), ("Accept", "application/json")]
+            for h in both_tokens(mut s)? { headers.push(h.clone()) }
+            let body = "{\"operationName\":\"$name\",\"variables\":$variables,\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$hash\"}}}"
+            let r = fetch(Request { method: "POST", url: "https://api-partner.spotify.com/pathfinder/v2/query", headers, body: std.bytes.of_str(body) }, doing)?
+            if r.status == 401 && !renewed {
+                renewed = true
+                forget_tokens(mut s)
+                continue
+            }
+            if r.status == 429 {
+                s.graph_calm = std.sys.Clock.now() + std.num.max(r.retry_after, 1) * SECOND
+                continue
+            }
+            let v = std.json.Value.parse_bytes(r.body) ?? .Null
+            let trouble = text_at(v, "errors/0/message")
+            if r.status == 412 || r.status == 405 || trouble == "PersistedQueryNotFound" {
+                Journal.note("Spotify does not know the query $name with this hash any more; the table in graph.blood is old")
+                s.lost_queries.push(hash.clone())
+                break
+            }
+            last = if r.status != 200 { .Http { doing: doing.clone(), status: r.status } } else { .Garbled { doing: doing.clone(), why: "the answer holds nothing" } }
+            if r.status == 200 && dig(v, "data") is .Some(_) { return v }
+            if !last.is_passing() { fail last }
+        }
+    }
+    fail last
+}
+
+// ---- small helps for JSON
+
+/// The part of `v` at a path such as "data/items/0/name".
+priv fn dig(v: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let cut = path.find("/") ?? path.len()
+    let here = if v.is_array() { v.at_view(std.num.parse_u64(path[0..cut]) ?? std.u64.MAX) } else { v.get_view(path[0..cut]) }
+    let .Some(next) = here else { return .None }
+    if next.is_null() { return .None }
+    if cut == path.len() { return .Some(next) }
+    dig(next, path[cut + 1..])
+}
+
+priv fn text_at(v: std.json.Value, path: str) -> str {
+    if dig(v, path) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+/// A number, also one that Spotify wrote as text.
+priv fn number_at(v: std.json.Value, path: str) -> u64 {
+    if dig(v, path) is .Some(x) { x.as_u64() ?? (std.num.parse_u64(x.as_str() ?? "") ?? 0) } else { 0 }
+}
+
+priv fn flag_at(v: std.json.Value, path: str) -> bool {
+    if dig(v, path) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+priv fn count_at(v: std.json.Value, path: str) -> u64 {
+    if dig(v, path) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 }
+}
+
+/// Pictures from a list of {url, width}, the smallest first; those without a width come last.
+priv fn pictures_at(v: std.json.Value, path: str) -> Vec<Cover> {
+    let out: Vec<Cover> = []
+    for i in 0..count_at(v, path) {
+        let url = text_at(v, "$path/$i/url")
+        if url.starts_with("https://") { out.push(Cover { url, width: number_at(v, "$path/$i/width").to_u32() }) }
+    }
+    out.sort_by { a, b => a.width.cmp(b.width) }
+    out
+}
+
+/// `s` as a JSON string, with its quotes.
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+/// `items` as a JSON list of strings.
+priv fn quoted_list(items: Vec<str>) -> str { "[${std.text.join([quoted(i) for i in items], ",")}]" }

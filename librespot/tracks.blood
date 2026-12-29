@@ -1,0 +1,290 @@
+/// Songs and episodes: what they are called, which files they have, and whether this account may play them.
+namespace librespot
+
+/// One stored file of a song. `format` is Spotify's number: 0, 1 and 2 are Ogg Vorbis at 96, 160 and 320 kbit/s.
+@derive(Copy, Eq)
+pub struct File { pub id: [u8; 20], pub format: u32 }
+
+/// How many kbit/s; the best a song has below or above it serves when that one is missing.
+@derive(Copy, Eq, Show)
+pub enum Quality { Low, Normal, High }
+
+pub struct Cover { pub url: str, pub width: u32 }
+
+pub struct Track {
+    pub uri: Uri
+    pub name: str = ""
+    /// Of an episode, its show.
+    pub artists: Vec<str> = []
+    /// The artists' addresses, in the same order; an episode has its show's here.
+    pub artist_uris: Vec<Uri> = []
+    pub album: str = ""
+    pub album_uri: Option<Uri> = .None
+    pub ms: u64 = 0
+    /// Its place on the album.
+    pub number: u32 = 0
+    pub disc: u32 = 0
+    pub explicit: bool = false
+    pub has_lyrics: bool = false
+    pub isrc: str = ""
+    /// The smallest first.
+    pub covers: Vec<Cover> = []
+    pub files: Vec<File> = []
+    /// Why this account can not play it, `.None` when it can. The same recording may still exist elsewhere (`others`).
+    pub blocked: Option<str> = .None
+    pub others: Vec<Id> = []
+}
+
+/// What a song's rights are judged by.
+priv struct Market { priv country: str, priv catalogue: str, priv now_ms: i64, priv hides_explicit: bool }
+
+priv const DOING_TRACKS: str = "reading about songs"
+
+/// The first file that Vorbis plays, in the order librespot tries them.
+pub fn Track.file(t: Track, q: Quality) -> Option<File> {
+    let order: [u32; 3] = match q { .Low => [0, 1, 2], .Normal => [1, 0, 2], .High => [2, 1, 0] }
+    for want in order {
+        for f in t.files {
+            if f.format == want { return .Some(f) }
+        }
+    }
+    .None
+}
+
+/// "First, Second"
+pub fn Track.artist_line(t: Track) -> str { std.text.join(t.artists, ", ") }
+
+/// Milliseconds since 1970 of a Date message. A missing month or day is the first.
+priv fn date_ms(data: [u8]) -> i64 fails { Error } {
+    let f: [i64; 5] = [1970, 1, 1, 0, 0]
+    for p in parts(data, DOING_TRACKS)? {
+        if p.n >= 1 && p.n <= 5 { f[(p.n - 1).to_u64()] = zigzag(p.value) }
+    }
+    // Days from 1970 to the first of March of that year, then on.
+    let y = if f[1] <= 2 { f[0] - 1 } else { f[0] }
+    let m = (f[1] + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + f[2] - 1 - 719_468
+    ((days * 24 + f[3]) * 60 + f[4]) * 60_000
+}
+
+/// Whether `list` ("DEATCH") names the country.
+priv fn names_country(list: str, country: str) -> bool {
+    let i: u64 = 0
+    while i + 2 <= list.len() {
+        if std.bytes.eq(std.bytes.of_str(list).view_of()[i..i + 2], country) { return true }
+        i += 2
+    }
+    false
+}
+
+/// Goes through restrictions and dates as librespot's player does before it plays.
+priv struct Judge { restricted: Option<str> = .None, settled: bool = false, dates: u64 = 0, started: bool = false }
+
+priv fn judge_restriction(mut j: Judge, data: [u8], m: Market) fails { Error } {
+    if j.settled { return }
+    let ours = false
+    let allowed: Option<str> = .None
+    let forbidden: Option<str> = .None
+    for p in parts(data, DOING_TRACKS)? {
+        if p.n == 2 { allowed = .Some(words(cut(data, p))) }
+        if p.n == 3 { forbidden = .Some(words(cut(data, p))) }
+        if p.n == 5 && words(cut(data, p)) == m.catalogue { ours = true }
+    }
+    if !ours || m.country.len() != 2 { return }
+    // The first restriction that speaks of our catalogue and names countries decides.
+    if allowed is .Some(list) {
+        j.settled = true
+        if !names_country(list, m.country) { j.restricted = .Some("it is not offered in ${m.country}") }
+    } else if forbidden is .Some(list) {
+        j.settled = true
+        if names_country(list, m.country) { j.restricted = .Some("it is not offered in ${m.country}") }
+    }
+}
+
+priv fn judge_date(mut j: Judge, data: [u8], m: Market) fails { Error } {
+    j.dates += 1
+    let start = deep(data, [2], DOING_TRACKS)?
+    if date_ms(start)? <= m.now_ms { j.started = true }
+}
+
+priv fn verdict(j: Judge) -> Option<str> {
+    if j.dates > 0 && !j.started { return .Some("it is not out yet") }
+    j.restricted.clone()
+}
+
+priv fn read_files(data: [u8], mut out: Vec<File>) fails { Error } {
+    let id: [u8; 20] = [0; 20]
+    let whole = false
+    let format: Option<u32> = .None
+    for p in parts(data, DOING_TRACKS)? {
+        if p.n == 1 && p.to - p.from == 20 {
+            for i in 0u64..20 { id[i] = data[p.from + i] }
+            whole = true
+        }
+        if p.n == 2 { format = .Some(p.value.to_u32()) }
+    }
+    if format is .Some(f) && whole { out.push(File { id, format: f }) }
+}
+
+/// An ImageGroup.
+priv fn read_covers(data: [u8], mut out: Vec<Cover>) fails { Error } {
+    for p in parts(data, DOING_TRACKS)? {
+        if p.n != 1 { continue }
+        let image = cut(data, p)
+        let id = ""
+        let width: u32 = 0
+        for q in parts(image, DOING_TRACKS)? {
+            if q.n == 1 { id = std.enc.hex_str(cut(image, q)) }
+            if q.n == 3 { width = zigzag(q.value).to_u32() }
+        }
+        if !id.is_empty() { out.push(Cover { url: "https://i.scdn.co/image/$id", width }) }
+    }
+    out.sort_by { a, b => a.width.cmp(b.width) }
+}
+
+/// A Track message.
+priv fn read_track(uri: Uri, data: [u8], m: Market) -> Track fails { Error } {
+    let t = Track { uri }
+    let j = Judge {}
+    let live: i64 = 0
+    for p in parts(data, DOING_TRACKS)? {
+        let b = cut(data, p)
+        match p.n {
+            2 => { t.name = words(b) },
+            3 => for q in parts(b, DOING_TRACKS)? {
+                if q.n == 1 && Id.from_bytes(cut(b, q)) is .Some(id) { t.album_uri = .Some(Uri { kind: .Album, id }) }
+                if q.n == 2 { t.album = words(cut(b, q)) }
+                if q.n == 17 { read_covers(cut(b, q), mut t.covers)? }
+            },
+            4 => {
+                if Id.from_bytes(deep(b, [1], DOING_TRACKS)?) is .Some(id) {
+                    t.artists.push(words(deep(b, [2], DOING_TRACKS)?))
+                    t.artist_uris.push(Uri { kind: .Artist, id })
+                }
+            },
+            5 => { t.number = zigzag(p.value).to_u32() },
+            6 => { t.disc = zigzag(p.value).to_u32() },
+            7 => { t.ms = std.num.max(zigzag(p.value), 0).to_u64() },
+            9 => { t.explicit = p.value != 0 },
+            10 => if words(deep(b, [1], DOING_TRACKS)?) == "isrc" { t.isrc = words(deep(b, [2], DOING_TRACKS)?) },
+            11 => judge_restriction(mut j, b, m)?,
+            12 => read_files(b, mut t.files)?,
+            13 => if Id.from_bytes(deep(b, [1], DOING_TRACKS)?) is .Some(id) { t.others.push(id) },
+            17 => { live = p.value.to_i64() },
+            18 => { t.has_lyrics = p.value != 0 },
+            19 => judge_date(mut j, b, m)?,
+            _ => {},
+        }
+    }
+    t.blocked = if live > m.now_ms { .Some("it is not out yet") } else { verdict(j) }
+    if t.blocked is .None && t.explicit && m.hides_explicit { t.blocked = .Some("the account hides explicit songs") }
+    t
+}
+
+/// An Episode message.
+priv fn read_episode(uri: Uri, data: [u8], m: Market) -> Track fails { Error } {
+    let t = Track { uri }
+    let j = Judge {}
+    for p in parts(data, DOING_TRACKS)? {
+        let b = cut(data, p)
+        match p.n {
+            2 => { t.name = words(b) },
+            7 => { t.ms = std.num.max(zigzag(p.value), 0).to_u64() },
+            12 => read_files(b, mut t.files)?,
+            68 => read_covers(b, mut t.covers)?,
+            70 => { t.explicit = p.value != 0 },
+            71 => {
+                let show = words(deep(b, [2], DOING_TRACKS)?)
+                t.artists = [show.clone()]
+                if Id.from_bytes(deep(b, [1], DOING_TRACKS)?) is .Some(id) { t.artist_uris = [Uri { kind: .Show, id }] }
+                t.album = show
+            },
+            75 => judge_restriction(mut j, b, m)?,
+            82 => judge_date(mut j, b, m)?,
+            _ => {},
+        }
+    }
+    t.blocked = verdict(j)
+    if t.blocked is .None && t.explicit && m.hides_explicit { t.blocked = .Some("the account hides explicit songs") }
+    t
+}
+
+priv fn market(s: Session) -> Market needs { std.sys.Clock } {
+    Market {
+        country: s.account.country.clone(), catalogue: s.account.catalogue.clone(),
+        now_ms: std.time.wall_ns() / 1_000_000, hides_explicit: s.account.hides_explicit,
+    }
+}
+
+/// Spotify's own record of each of `uris` (TRACK_V4 and its like), by address; what it does not know is missing.
+/// 200 at a time, and as many as six such batches at once.
+priv fn records(mut s: Session, uris: Vec<Uri>) -> Map<Uri, Vec<u8>> needs { World } fails { Error } {
+    let batches: Vec<Ask> = []
+    let seen: Set<Uri> = Set.new()
+    let w = proto.Writer.new()
+    let n: u64 = 0
+    for u in uris {
+        let kind: i32 = match u.kind { .Artist => 8, .Album => 9, .Track => 10, .Show => 11, .Episode => 12, .Playlist => 0 }
+        if kind == 0 || !seen.insert(u) { continue }
+        let query = proto.Writer.new()
+        query.int32(1, kind)
+        let one = proto.Writer.new()
+        one.string(1, u.text())
+        one.message(2, query.view_of())
+        w.message(2, one.view_of())
+        n += 1
+        if n == 200 {
+            batches.push(record_batch(owned(w.view_of())))
+            w = proto.Writer.new()
+            n = 0
+        }
+    }
+    if n > 0 { batches.push(record_batch(owned(w.view_of()))) }
+    let found: Map<Uri, Vec<u8>> = Map.new()
+    for body in ask_many(mut s, batches)? {
+        for p in parts(body, DOING_TRACKS)? {
+            if p.n != 2 { continue }
+            let kinds = cut(body, p)
+            for q in parts(kinds, DOING_TRACKS)? {
+                if q.n != 3 { continue }
+                let one = cut(kinds, q)
+                let value = deep(one, [3, 2], DOING_TRACKS)?
+                if value.is_empty() {
+                    let status: u64 = 0
+                    for h in parts(deep(one, [1], DOING_TRACKS)?, DOING_TRACKS)? { if h.n == 1 { status = h.value } }
+                    Journal.note("Spotify has no record of ${words(deep(one, [2], DOING_TRACKS)?)}: it says $status")
+                    continue
+                }
+                found.insert(Uri.parse(words(deep(one, [2], DOING_TRACKS)?))?, value)
+            }
+        }
+    }
+    found
+}
+
+priv fn record_batch(move body: Vec<u8>) -> Ask {
+    Ask { method: "POST", path: "/extended-metadata/v0/extended-metadata", kind: "application/x-protobuf", body, doing: DOING_TRACKS }
+}
+
+/// Details of many songs and episodes, in the order asked, `.None` for each that Spotify does not know.
+pub fn Session.tracks(mut s: Session, uris: Vec<Uri>) -> Vec<Option<Track>> needs { World } fails { Error } {
+    let found = records(mut s, [u for u in uris if u.kind is .Track | .Episode])?
+    let m = market(s)
+    let out: Vec<Option<Track>> = []
+    for u in uris {
+        if found.get_view(u) is .Some(value) {
+            out.push(.Some(if u.kind is .Track { read_track(u, value.view_of(), m)? } else { read_episode(u, value.view_of(), m)? }))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+/// Details of one song or episode.
+pub fn Session.track(mut s: Session, uri: Uri) -> Track needs { World } fails { Error } {
+    if !(uri.kind is .Track | .Episode) { fail .BadLink { text: uri.text() } }
+    let all = s.tracks([uri])?
+    if all[0] is .Some(t) { return t.clone() }
+    fail .NotFound { what: "that ${uri.kind.word()}" }
+}

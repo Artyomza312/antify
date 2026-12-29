@@ -1,0 +1,254 @@
+/// `spot` against a pretended Spotify on this Mac, for tests only: see README.md. It has two verbs more:
+/// `hold SECONDS` keeps a session alive, and `seek SONG FILE` compares bytes from many places with the whole file,
+/// then reads it through, and looks how much memory that takes.
+namespace librespot.fake
+
+priv fn hold(seconds: u64, config: librespot.Config) needs { librespot.World, std.sys.Stdio } fails { librespot.Error } {
+    let s = librespot.Session.open(config.clone())?
+    let start = std.sys.Clock.now()
+    let was = true
+    while std.sys.Clock.now() - start < seconds * 1_000_000_000 {
+        let up = s.tick() ?? false
+        if up != was {
+            std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1_000_000_000} s: ${if up { "up" } else { "down" }}")
+            was = up
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    s.close()
+}
+
+/// Plays another device's part and its own, and prints what it hears.
+priv fn connect(config: librespot.Config) needs { librespot.World, std.sys.Stdio } fails { librespot.Error } {
+    let s = librespot.Session.open(config.clone())?
+    defer librespot.Session.close(move s)
+    let song = "spotify:track:0wcFtOGNXQnQFZ8QRh12U1"
+    s.appear("A Mac")?
+    s.volume_here(50)?
+    let start = std.sys.Clock.now()
+    let step: u64 = 0
+    while std.sys.Clock.now() - start < 3_000_000_000 {
+        for e in s.events() {
+            std.sys.Stdio.eprintln(match e {
+                .Playlist { uri, revision } => "playlist $uri, a revision of ${revision.len()} bytes",
+                .Library => "library",
+                .Saved { uri, on } => "saved $uri $on",
+                .Devices => "devices ${std.text.join(["${d.name} (${d.kind}, ${d.volume}%${if d.active { ", active" } else { "" }}${if d.is_me { ", me" } else { "" }})" for d in s.devices()], ", ")}; elsewhere ${if s.elsewhere() is .Some(p) { "${p.song} ${p.at_ms}/${p.ms} ${p.running}" } else { "nothing" }}",
+                .Told(c) => match c {
+                    .Pause => "told pause",
+                    .Seek(ms) => "told seek $ms",
+                    .Volume(v) => "told volume $v",
+                    .Play { context, song, index, at_ms, .. } => "told play $context $song $index $at_ms",
+                    _ => "told something",
+                },
+            })
+        }
+        if step == 0 && s.is_live() && std.sys.Clock.now() - start > 1_000_000_000 {
+            step = 1
+            let now = librespot.Playing { context: "spotify:playlist:37i9dQZF1DXbIbVYph0Zr5", song: song.clone(), ms: 61_001, at_ms: 0, since_ms: 1, running: true, next: [song.clone()] }
+            s.plays(.Some(now.clone()))?
+            s.plays(.Some(librespot.Playing { running: false, at_ms: 2000, ..now }))?
+            s.plays(.None)?
+            for c in [librespot.Command.Pause, .Resume, .Next, .Previous, .Seek(5), .Shuffle(true), .Repeat { all: true, one: false }, .Queue(song.clone()), .Volume(20), .Play { context: "spotify:album:x", songs: [], song: "", index: 3, at_ms: 9 }, .Play { context: "", songs: [song.clone()], song: "", index: 0, at_ms: 0 }] { s.tell_device("phone-1", c)? }
+            s.transfer("phone-1")?
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// A song must be fit for a thread of its own.
+priv fn fits_a_thread<T: std.Portable>(_x: T) {}
+
+priv fn seek(song: str, file: str, config: librespot.Config) -> u8 needs { librespot.World, std.sys.Stdio, std.sys.Fs } fails { librespot.Error, std.sys.IoError } {
+    let want = std.sys.Fs.read(file)?
+    let s = librespot.Session.open(config.clone())?
+    defer librespot.Session.close(move s)
+    let g = s.song(librespot.Uri.parse(song)?)?
+    fits_a_thread(g)
+    let same = g.len() == want.len()
+    let piece: Vec<u8> = Vec.filled(7001, 0)
+    let rng = std.rand.seeded(7)
+    let compared: u64 = 0
+    let waits: u64 = 0
+    let unread = g.held()
+    let most: u64 = 0
+    for turn in 0u64..300 {
+        let at = if turn == 0 { g.len() - 100 } else { rng.below(g.len()) }
+        g.seek(at)
+        let got: u64 = 0
+        while got < 20_000 {
+            match g.read(mut piece)? {
+                .Bytes(n) => {
+                    if !std.bytes.eq(piece.view_of()[0..n], want.view_of()[at + got..at + got + n]) { same = false }
+                    got += n
+                    compared += n
+                },
+                .Waiting => {
+                    waits += 1
+                    g.wait(1000)
+                },
+                .End => break,
+            }
+        }
+        if g.position() != at + got { same = false }
+    }
+    g.seek(0)
+    let through: u64 = 0
+    while true {
+        match g.read(mut piece)? {
+            .Bytes(n) => {
+                if !std.bytes.eq(piece.view_of()[0..n], want.view_of()[through..through + n]) { same = false }
+                through += n
+                most = std.num.max(most, g.held())
+            },
+            .Waiting => g.wait(1000),
+            .End => break,
+        }
+    }
+    if through != want.len() { same = false }
+    g.seek(0)
+    std.sys.Stdio.eprintln("${want.len() / 1000} KB; in memory: unread ${unread / 1000} KB, at most ${most / 1000} KB, at the end and back at the start ${g.held() / 1000} KB")
+    if unread > 70_000 || most > 4_200_000 || (want.len() > 4_000_000 && g.held() > 200_000) || g.buffered() < 65_000 { same = false }
+    std.sys.Stdio.eprintln("300 places, $compared bytes compared, waited $waits times; gain ${g.gain.track_db} dB, peak ${g.gain.track_peak}, album ${g.gain.album_db} dB, ${g.gain.album_peak}: ${if same { "all the same" } else { "DIFFERENT" }}")
+    g.close()
+    if same { 0 } else { 1 }
+}
+
+/// Reads a song through from byte `from`, as fast as it comes, and compares it; how far it got.
+priv fn through(mut g: librespot.Song, want: Vec<u8>, from: u64, to: u64) -> (u64, bool) needs { librespot.World, std.sys.Stdio } {
+    let piece: Vec<u8> = Vec.filled(7001, 0)
+    let at = from
+    let same = true
+    g.seek(from)
+    let patience: u64 = 0
+    while at < to && patience < 60 {
+        let got: librespot.Read = try { g.read(mut piece)? } catch { e => {
+            std.sys.Stdio.eprintln("at byte $at: ${e.message()}")
+            return (at, same)
+        } }
+        match got {
+            .Bytes(n) => {
+                if !std.bytes.eq(piece.view_of()[0..n], want.view_of()[at..at + n]) { same = false }
+                at += n
+                patience = 0
+            },
+            .Waiting => {
+                patience += 1
+                std.sys.Clock.sleep(std.time.millis(50))
+            },
+            .End => break,
+        }
+    }
+    (at, same)
+}
+
+/// The network goes ten seconds into a song. The file FAKE_GONE tells the pretended Spotify to be dead.
+priv fn keep(song: str, file: str, manner: str, config: librespot.Config) -> u8 needs { librespot.World, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { librespot.Error, std.sys.IoError } {
+    let want = std.sys.Fs.read(file)?
+    let s = librespot.Session.open(config.clone())?
+    defer librespot.Session.close(move s)
+    let uri = librespot.Uri.parse(song)?
+    let g = s.song(uri)?
+    let good = true
+    let began = std.sys.Clock.now()
+    let most: u64 = 0
+    // One that nobody reads gets its first megabyte.
+    while g.tend() > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+    std.sys.Stdio.eprintln("unread: ${g.kept() / 1000} KB on the disk, ${g.held() / 1000} KB in memory")
+    if g.kept() < 1_000_000 || (!g.is_whole() && g.kept() > 1_400_000) || g.held() > 70_000 { good = manner != "" }
+    let (_, first) = through(mut g, want, 0, 400_000)
+    let (late, ends) = (std.sys.Clock.now() + 10_000_000_000, false)
+    while !ends && std.sys.Clock.now() < late {
+        most = std.num.max(most, g.held())
+        ends = g.tend() == 0
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Stdio.eprintln("after ${(std.sys.Clock.now() - began) / 1_000_000} ms: ${g.kept() / 1000} of ${(g.len() + 167) / 1000} KB on the disk, whole ${g.is_whole()}, at most ${most / 1000} KB in memory; the folder has ${librespot.Disk.size() / 1000} KB")
+    if manner == "part" { return if first { 0 } else { 1 } }
+    let gone = std.sys.Env.var("FAKE_GONE") ?? "/dev/null"
+    std.sys.Fs.write(gone, b"x")?
+    let same = first
+    for (from, name) in [(400_000u64, "to its end"), (0u64, "again from the start")] {
+        let (at, ok) = through(mut g, want, from, want.len())
+        std.sys.Stdio.eprintln("without a network $name: ${at == want.len()} $ok, ${g.held() / 1000} KB in memory")
+        if at != want.len() || !ok { same = false }
+    }
+    let rng = std.rand.seeded(3)
+    for _ in 0u64..100 {
+        let at = rng.below(want.len())
+        let to = std.num.min(at + 100_000, want.len())
+        let (there, ok) = through(mut g, want, at, to)
+        if there < to || !ok { same = false }
+    }
+    std.sys.Stdio.eprintln("100 places without a network: $same")
+    if manner == "clear" {
+        librespot.Disk.clear()
+        let (at, ok) = through(mut g, want, 0, want.len())
+        std.sys.Stdio.eprintln("cleared: ${librespot.Disk.size()} bytes; it plays on: ${at == want.len()} $ok")
+        if librespot.Disk.size() != 0 || at != want.len() || !ok { same = false }
+    } else {
+        let h = s.song(uri)?
+        let (at, ok) = through(mut h, want, 0, want.len())
+        h.close()
+        std.sys.Stdio.eprintln("opened anew without a network: ${at == want.len()} $ok")
+        if at != want.len() || !ok { same = false }
+    }
+    g.close()
+    std.sys.Stdio.eprintln(if same && good { "kept well" } else { "NOT WELL" })
+    if same && good { 0 } else { 1 }
+}
+
+/// Starts and opens one song at once, as a player does; FIRST tells the session of it. Prints how long that took.
+priv fn start(song: str, first: bool, fill: bool, config: librespot.Config) needs { librespot.World, std.sys.Stdio } fails { librespot.Error } {
+    let uri = librespot.Uri.parse(song)?
+    let began = std.sys.Clock.now()
+    let s = librespot.Session.open(config.clone(), if first { .Some(uri) } else { .None })?
+    defer librespot.Session.close(move s)
+    let opened = std.sys.Clock.now()
+    let g = s.song(uri)?
+    defer librespot.Song.close(mut g)
+    let piece: Vec<u8> = Vec.filled(7001, 0)
+    while g.read(mut piece)? is .Waiting { g.wait(5) }
+    std.sys.Stdio.eprintln("first bytes after ${(std.sys.Clock.now() - began) / 1_000_000} ms, the session after ${(opened - began) / 1_000_000}")
+    if fill { while g.tend() > 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
+    for _ in 0u64..5 { let _ = s.tick()? }
+    std.sys.Stdio.eprintln("${s.account().plan}, ${s.account().country}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = std.num.parse_u64(std.sys.Env.var("FAKE_PORT") ?? "") ?? 0
+        let key = std.sys.Env.var("FAKE_KEY") ?? ""
+        if port == 0 {
+            std.sys.Stdio.eprintln("FAKE_PORT names the port of the pretended Spotify")
+            return 2
+        }
+        provide { librespot.MacCalls, librespot.Web.Mac, librespot.Web.Local(port), librespot.Vault.Mac("Blood music test", true), librespot.Disk.Mac(std.sys.Env.var("FAKE_DISK") ?? "", std.num.parse_u64(std.sys.Env.var("FAKE_DISK_MOST") ?? "") ?? 500_000_000), librespot.Journal.Stderr(args.contains("-v")) } {
+            let config = librespot.Config { access_point_key: key }
+            try {
+                if args.len() > 1 && args[0] == "hold" {
+                    hold(std.num.parse_u64(args[1]) ?? 10, config)?
+                    return 0
+                }
+                if args.len() > 0 && args[0] == "connect" {
+                    connect(config)?
+                    return 0
+                }
+                if args.len() > 2 && args[0] == "seek" { return seek(args[1], args[2], config)? }
+                if args.len() > 1 && args[0] == "start" {
+                    start(args[1], args.contains("first"), args.contains("fill"), config)?
+                    return 0
+                }
+                if args.len() > 2 && args[0] == "keep" { return keep(args[1], args[2], if args.len() > 3 { args[3] } else { "" }, config)? }
+            } catch {
+                librespot.Error.KeyRefused => return 3,
+                _ => {
+                    std.sys.Stdio.eprintln("it failed")
+                    return 1
+                },
+            }
+            librespot.spot.run(args, config)
+        }
+    }
+}

@@ -1,0 +1,336 @@
+/// Pictures of every screen, drawn without a window: `bloodify_shots OUT-FOLDER [NAME..]`, with a picture of a visual in STAGE for the visualizer, from the folder of the workspace.
+namespace bloodify
+
+fn load_cover(mut sh: ui.Window, mut look: Look, url: str, path: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let img = image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
+        let toks = visuals.cover_tokens(img.pixels)
+        for big in [false, true] {
+            let side = look.covers.side(big)
+            let x = image.resample(img, side, side, .Lanczos)?
+            let id = sh.upload_image(x.pixels, side.to_u64(), side.to_u64())
+            look.covers.put(Want { url: url.clone(), side }, id, tint_of(toks), toks.clone())
+        }
+    } catch { _ => std.sys.Stdio.eprintln("no $path") }
+}
+
+fn shot(mut sh: ui.Window, mut look: Look, s: State, path: str) needs { std.sys.Fs, ui.WindowHost, std.sys.Stdio } {
+    let w = ui.Scene.open<Msg>(256, s.w, s.h)
+    let st = s.clone()
+    // A few frames, for what is measured first and what springs.
+    let now: u64 = 1_000_000_000
+    for _ in 0u64..40 {
+        now += 16_666_667
+        w.input_with(mut st, .Tick { now_ns: now }, { s, mut v => draw(mut v, look, s) }, { mut _s, move _m, move c => move c })
+        w.invalidate()
+        let kind = w.step_host_with(st, mut sh, { s, mut v => draw(mut v, look, s) })
+        if !(kind is .Idle) { let _ = sh.present_offscreen(mut w, kind, true) }
+    }
+    // The signs it asked for, and once more.
+    let signs = look.covers.take_wanted()
+    let any = false
+    for x in signs { if x.url.starts_with("sign:") {
+        any = true
+        let id = sh.upload_image(draw_sign(x.url, x.side), x.side.to_u64(), x.side.to_u64())
+        look.covers.put(x.clone(), id, 0, [])
+    } else if x.wide() {
+        let got = try { image.decode(std.sys.Fs.read("app/bloodify/pretend/covers/${x.url.replace("pretend:", "")}.jpg") ?? [], image.Caps.default())? } catch { _ => continue }
+        if (try pic_of(move got, x)).ok() is .Some(p) {
+            any = true
+            let id = sh.upload_image(p.pixels, p.side.to_u64(), p.tall.to_u64())
+            look.covers.put(x.clone(), id, tint_of(p.tokens), p.tokens, p.tall.to_f32() / p.side.to_f32())
+        }
+    } }
+    if any { return shot(mut sh, mut look, s, path) }
+    if !sh.screenshot(path) { std.sys.Stdio.eprintln("no picture: $path") }
+}
+
+fn shots() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    {
+        let args = std.os.args()
+        if args.is_empty() { return 2 }
+        let dir = args[0]
+        let only = args.slice(1, args.len())
+        let sh = ui.Window.open(1280.0, 820.0, "Bloodify", .Dark, .Headless { scale: if std.sys.Env.var("ONE") is .Some(_) { .Scale1x } else { .Retina2x } })
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        let kind: Type = match std.sys.Env.var("TYPE") ?? "" { "a" => .System, "b" => .Geist, "c" => .Serif, _ => .SerifGeist }
+        set_type(mut sh, kind, "app/bloodify/fonts")
+        let mut_scale: f32 = if std.sys.Env.var("ONE") is .Some(_) { 1.0 } else { 2.0 }
+        let look = Look { covers: Covers.new(), visual: ui.ImageId.none(), level: 0.0, title: kind.title_scale() }
+        defer look.close()
+        look.covers.scale = mut_scale
+        look.k = mut_scale
+        for k in 1u64..23 {
+            let n = if k < 10 { "0$k" } else { "$k" }
+            load_cover(mut sh, mut look, "pretend:c$n", "app/bloodify/pretend/covers/c$n.jpg")
+        }
+        let base = pretend_state()
+        let pics: Vec<str> = ["home", "playlist", "liked", "album", "artist", "artist-wide", "artist-five", "artist-low", "liked-by", "shelf", "keys", "search", "lyrics", "queue", "eq", "menu", "palette", "add", "drag", "dialog", "stage", "stage-words", "stage-look", "welcome", "no-entry", "guest", "search-none", "search-before", "no-list", "bright", "mosaic", "paused", "adder", "songmenu", "tip", "lib-all", "lib-custom", "lib-list", "lib-large", "lib-small", "lib-menu", "covers-only", "wide", "wide-now", "settings", "small", "scripts", "scrolled", "scrolling", "scrolled-narrow", "scrolled-panel", "scrolled-artist", "tint-light", "tint-grey", "folded", "solo-1", "solo-2", "solo-3", "solo-4", "solo-5", "solo-6", "halt-early", "early-page", "halt-account", "halt-now", "halt-slow"]
+        for name in only { if name.starts_with("tip:") { pics.push(name.clone()) } }
+        for name in pics {
+            if !only.is_empty() && !only.contains(name) { continue }
+            let s = base.clone()
+            pretend_screen(mut s, name)
+            // How wide the panel at the right is.
+            let right = std.num.parse_u64(std.sys.Env.var("RIGHT") ?? "") ?? 0
+            if right > 0 { s.right_wide = right.to_f32() }
+            // `tip:Shuffle:600:400`: that tooltip, at that place; ZOOM in thousandths.
+            if name.starts_with("tip:") {
+                let p = name.split(":")
+                let y = (std.num.parse_f64(p[3]) ?? 0.0).to_f32()
+                s.tip = Tip { label: p[1].clone(), x: (std.num.parse_f64(p[2]) ?? 0.0).to_f32(), top: y, bottom: y + 34.0, shown: true }
+            }
+            let z = std.num.parse_u64(std.sys.Env.var("ZOOM") ?? "") ?? 0
+            if z > 0 {
+                let _ = sh.set_ui_scale(z)
+                s.zoom = z.to_f32() / 1000.0
+                s.w = 1280.0 / s.zoom
+                s.h = 820.0 / s.zoom
+                look.k = mut_scale * s.zoom
+                look.covers.scale = look.k
+            }
+            s.scale = mut_scale
+            if s.stage {
+                try {
+                    let img = image.decode(std.sys.Fs.read(std.sys.Env.var("STAGE") ?? "")?, image.Caps.default())?
+                    let _ = sh.upload_external(ui.ExternalSlot { raw: 1 }, img.pixels, img.w.to_u64(), img.h.to_u64(), .Rgba8)
+                    look.visual = ui.ImageId.external(ui.ExternalSlot { raw: 1 })
+                } catch { _ => std.sys.Stdio.eprintln("no picture of a visual") }
+            }
+            if s.w != 1280.0 && std.sys.Env.var("ZOOM") is .None { sh.set_logical_size(s.w.to_u32(), s.h.to_u32()) }
+            shot(mut sh, mut look, s, "$dir/$name.png")
+            if s.w != 1280.0 && std.sys.Env.var("ZOOM") is .None { sh.set_logical_size(1280, 820) }
+        }
+        0
+    }
+}
+
+/// Brings the made-up app to the screen `name`.
+pub fn pretend_screen(mut s: State, name: str) {
+    s.right = .None
+    if name == "wide" || name == "wide-now" { s.right = .Now }
+    screen_of(mut s, name)
+    s.shelve()
+}
+
+priv fn screen_of(mut s: State, name: str) {
+    match name {
+        "playlist" => {
+            s.place = .List("spotify:playlist:p0")
+            let _ = s.sel.insert("m0-3")
+            let _ = s.sel.insert("m0-4")
+        }
+        "scrolled" | "scrolling" | "scrolled-narrow" | "scrolled-panel" | "scrolled-artist" => {
+            let uri = if name == "scrolled-artist" { "spotify:artist:p2" } else { "spotify:playlist:p0" }
+            s.place = .List(uri.clone())
+            s.scroll.insert(uri, if name == "scrolling" { s.sticks_at() + 22.0 } else { 520.0 })
+            if name == "scrolled-panel" { s.right = .Queue }
+            if name == "scrolled-narrow" { s.w = 960.0 }
+        }
+        "tint-light" | "tint-grey" => {
+            let uri: str = if name == "tint-light" { "spotify:playlist:p6" } else { "spotify:playlist:p11" }
+            s.place = .List(uri.clone())
+            s.scroll.insert(uri, 40.0)
+        }
+        "folded" => s.side_small = true
+        "solo-1" | "solo-2" | "solo-3" | "solo-4" | "solo-5" | "solo-6" => {
+            let states: [SoloState; 6] = [.NeedsKey, .NeedsKey, .Fetching { done: 9_300_000, total: 16_000_000 }, .Unpaired, .Ready, .Failed(soloist.Trouble.message(.Denied))]
+            let i = name.byte(5).to_u64() - 49
+            s.solo = SoloView { open: true, begun: true, state: states[i].clone(), text: if i == 1 { "spak_0123456789abcdefghijkl" } else { "" }, found: i == 1 }
+        }
+        "halt-early" => {
+            s.play.on = false
+            s.halt = .Some(Halt { refused: .Account, early: true })
+        }
+        "early-page" => {
+            s.place = .List("spotify:artist:none")
+            s.early = .Some(List { uri: "spotify:artist:none", name: "Night Swimmers", cover: s.home[0].cards[1].cover.clone() })
+        }
+        "halt-account" | "halt-now" | "halt-slow" => {
+            s.play.on = false
+            s.play.trouble = "Not played"
+            s.halt = .Some(Halt { refused: if name == "halt-account" { .Account } else if name == "halt-now" { .Now } else { .No }, why: "It didn't start within 30 seconds" })
+        }
+        "scripts" => {
+            // Titles in other scripts beside Latin.
+            s.place = .List("spotify:playlist:p4")
+            if s.lib.list("spotify:playlist:p4") is .Some(l) { s.lib.fresh(List { name: "深夜 बारिश 밤 Drive", ..l.to_owned() }) }
+        }
+        "liked" => {
+            s.place = .List(LIKED)
+            s.scroll.insert(LIKED.clone(), 700.0)
+        }
+        "album" => s.place = .List("spotify:album:p2")
+        "artist" => s.go(.List("spotify:artist:p2"))
+        "artist-five" => {
+            s.go(.List("spotify:artist:p2"))
+            if s.lib.list("spotify:artist:p2") is .Some(l) {
+                let rows = l.rows.clone()
+                rows.push(Row { song: 77, mark: "six" })
+                s.lib.fresh(List { rows, ..l.to_owned() })
+            }
+            s.scroll.insert("spotify:artist:p2", 330.0)
+        }
+        "artist-wide" => {
+            s.go(.List("spotify:artist:p2"))
+            if s.lib.list("spotify:artist:p2") is .Some(l) { s.lib.fresh(List { banner: "pretend:banner", ..l.to_owned() }) }
+        }
+        "artist-low" => {
+            s.go(.List("spotify:artist:p2"))
+            s.scroll.insert("spotify:artist:p2", 500.0)
+        }
+        "liked-by" => s.go(.List("bloodify:liked:spotify:artist:p2"))
+        "shelf" => s.place = .Shelf { of: "spotify:artist:p2", name: "Albums" }
+        "search" => {
+            s.place = .Search
+            s.query = "night"
+            s.found = Found { text: "night", songs: [0, 5, 44, 35, 132], shelves: [Shelf { name: "Artists", cards: pretend_home()[2].cards.clone() }, Shelf { name: "Albums", cards: pretend_albums(18, 8) }] }
+        }
+        "lyrics" => {
+            s.place = .List("spotify:playlist:p0")
+            s.right = .Lyrics
+        }
+        "queue" => s.right = .Queue
+        "lib-all" => {}
+        "lib-custom" => {
+            s.browse.kind = .Playlists
+            s.browse.whose = .Mine
+            s.browse.by = .Custom
+            s.browse_rev += 1
+        }
+        "lib-list" => {
+            s.browse.shape = .List
+            s.browse.by = .Custom
+            s.browse.open.insert("spotify:user:you:folder:f1")
+            s.browse_rev += 1
+        }
+        "lib-large" => {
+            s.browse.shape = .Large
+            s.browse_rev += 1
+        }
+        "lib-small" => {
+            s.browse.shape = .Small
+            s.browse_rev += 1
+        }
+        "lib-menu" => {
+            s.browse.kind = .Playlists
+            s.browse.by = .Custom
+            s.browse_rev += 1
+            s.side_menu = true
+        }
+        "covers-only" => s.side_small = true
+        "wide" => {
+            s.w = 1920.0
+            s.h = 1080.0
+        }
+        "wide-now" => {
+            s.w = 1920.0
+            s.h = 1080.0
+            s.place = .List("spotify:playlist:p0")
+        }
+        "tip" => {
+            s.right = .Queue
+            s.queue.shuffle = true
+            s.place = .List("spotify:playlist:p0")
+            s.tip = Tip { label: "Queue", x: 1042.0, top: 762.0, bottom: 796.0, shown: true }
+        }
+        "eq" => {
+            s.place = .Equalizer
+            s.preset = 7
+            s.eq = sound.PRESETS[7].curve()
+        }
+        "menu" => {
+            s.place = .List("spotify:playlist:p0")
+            let _ = s.sel.insert("m0-1")
+            s.menu = .Some(Menu { x: 620.0, y: 470.0, on: .Row(1), items: [
+                Choice { label: "Play next", symbol: "text.line.first.and.arrowtriangle.forward", act: .PlayNext }, Choice { label: "Add to the queue", symbol: "text.append", act: .InLine },
+                Choice { label: "Add to a playlist", symbol: "text.badge.plus", act: .AddTo }, Choice { label: "Like", symbol: "heart", act: .Like },
+                Choice { label: "Go to the album", symbol: "square.stack", act: .Album, line: true }, Choice { label: "Go to the artist", symbol: "person", act: .Artist }, Choice { label: "Start a radio", symbol: "dot.radiowaves.left.and.right", act: .Radio },
+                Choice { label: "Copy the link", symbol: "link", act: .CopyLink, line: true }, Choice { label: "Remove from this playlist", symbol: "trash", act: .Remove, keys: "⌫", line: true, grave: true }] })
+        }
+        "palette" => s.palette = .Some(Palette { text: "la", at: 1, found: [
+            Hit { label: "Lyrics", note: "Show", symbol: "quote.bubble", keys: "L", msg: .Nothing }, Hit { label: "late night, red light", note: "Playlist", cover: pretend_cover(0), msg: .Nothing },
+            Hit { label: "Last Light", note: "Album", cover: pretend_cover(13), msg: .Nothing }, Hit { label: "Paper Lanterns", note: "Saint Arden", cover: pretend_cover(9), msg: .Nothing },
+            Hit { label: "Search for \"la\"", symbol: "magnifyingglass", msg: .Nothing }] })
+        "add" => s.palette = .Some(Palette { adding: [1, 2, 3], found: [Hit { label: x.name.clone(), cover: x.cover.clone(), note: "Playlist", msg: .Nothing } for x in s.lib.side if x.mine && !x.folder] })
+        "drag" => {
+            s.place = .List("spotify:playlist:p0")
+            s.drag = .Some(Drag { songs: [1, 2], label: "2 songs", x: 128.0, y: 372.0, live: true })
+        }
+        "keys" => s.dialog = .Some(.Keys)
+        "dialog" => s.dialog = .Some(.Words { list: "spotify:playlist:p0", name: "late night, red light", about: "windows down, volume up" })
+        "stage" => s.stage = true
+        "stage-words" => {
+            s.stage = true
+            s.stage_words = true
+        }
+        "stage-look" => {
+            s.stage = true
+            s.stage_settings = true
+            s.looks = Looks { at: 1, all: [LookInfo { id: "light-show", name: "Light show" }, LookInfo { id: "melt", name: "Melt", sliders: [Slider { name: FROM_COVER.clone(), label: "Colours", min: 0.0, max: 1.0, step: 1.0, usual: 0.0, options: ["Its own", "From the cover"] }, Slider { name: "speed", label: "Speed", min: 0.0, max: 2.0, step: 0.01, usual: 1.0 }, Slider { name: "swirl", label: "Swirl", min: 0.0, max: 2.0, step: 0.01, usual: 1.3 }, Slider { name: "folds", label: "Folds", min: 0.0, max: 1.0, step: 0.01, usual: 0.5 }] }, LookInfo { id: "blocks", name: "Blocks" }, LookInfo { id: "minimal", name: "Minimal" }, LookInfo { id: "mine", name: "My first one", own: true }] }
+        }
+        "welcome" => s.who = .Out
+        "no-entry" => {
+            s.who = .Out
+            s.no_entry = "Playing needs Spotify Premium, and this account doesn't have it"
+        }
+        "guest" => {
+            s.who = .Guest
+            s.home = []
+            s.recent = []
+            let _ = s.lib.fresh_side([])
+        }
+        "search-none" => {
+            s.place = .Search
+            s.query = "qwxz"
+            s.found = Found { trouble: "Nothing found for \"qwxz\"" }
+        }
+        "search-before" => {
+            s.place = .Search
+            s.searches = ["nova kline", "late night drive", "जगजीत सिंह"]
+        }
+        "no-list" => {
+            s.place = .List("spotify:playlist:none")
+            s.no_list = "spotify:playlist:none"
+            s.no_list_why = "Spotify doesn't have that playlist"
+        }
+        "adder" => {
+            s.place = .List("spotify:playlist:p0")
+            s.right = .Now
+            on(mut s, .Adder { songs: [0], x: 300.0, y: 732.0 }, mut ui.Cmds.new<Msg>())
+            if s.adder is .Some(a) { s.adder = .Some(Adder { done: true, ..a.clone() }) }
+        }
+        "songmenu" => {
+            s.place = .List("spotify:playlist:p0")
+            on(mut s, .RightClick { on: .Row(6), x: 560.0, y: 380.0 }, mut ui.Cmds.new<Msg>())
+            on(mut s, .SubOpen(true), mut ui.Cmds.new<Msg>())
+        }
+        "paused" => {
+            s.place = .List("spotify:playlist:p0")
+            s.right = .Now
+            s.play.on = false
+            let _ = s.lib.liked.insert(0)
+        }
+        "mosaic" => {
+            for i in [1u64, 3, 6] { s.lib.dress("spotify:playlist:p$i", mosaic([pretend_cover(i), pretend_cover(i + 7), pretend_cover(i + 4), pretend_cover(i + 11)]), "") }
+            s.place = .List("spotify:playlist:p6")
+        }
+        "bright" => s.place = .List("spotify:playlist:p5")
+        "settings" => {
+            s.place = .Settings
+            s.folders = ["/Users/you/Music"]
+            s.took_ms = 43
+        }
+        "small" => {
+            s.w = 960.0
+            s.h = 620.0
+            s.right = .Queue
+        }
+        _ => {}
+    }
+}
+
+namespace bloodify.shots
+
+pub fn main() -> u8 { provide { ui.WindowHost, std.sys.Host } { bloodify.shots() } }

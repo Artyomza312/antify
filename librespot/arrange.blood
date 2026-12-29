@@ -1,0 +1,240 @@
+/// The library as Spotify shows it: its order, its folders, what is pinned, and when things were added and played.
+namespace librespot
+
+/// A place in the library's own order. Things are named by address: "spotify:playlist:..", or `Folder.uri`.
+pub enum Slot {
+    Top
+    End
+    Before(str)
+    After(str)
+    /// As the last thing in this folder.
+    Inside(str)
+}
+
+// ---- folders and order
+
+/// The mark that names a folder: from "spotify:user:NAME:folder:ID" or "spotify:start-group:ID:Name"; "" for other things.
+priv fn group_of(what: str) -> str {
+    let bits = what.split(":")
+    if bits.len() >= 3 && (bits[1] == "start-group" || bits[1] == "end-group") { return bits[2].clone() }
+    if bits.len() == 5 && bits[1] == "user" && bits[3] == "folder" { return bits[4].clone() }
+    ""
+}
+
+priv fn folder_uri(s: Session, group: str) -> str {
+    let user = ""
+    std.enc.push_percent(mut user, s.account.user, .Component)
+    "spotify:user:$user:folder:$group"
+}
+
+priv fn group_start(group: str, name: str) -> str {
+    let its = ""
+    std.enc.push_percent(mut its, name, .Component)
+    "spotify:start-group:$group:$its"
+}
+
+/// The rows from..to that a thing takes up, a folder with all that is in it.
+priv fn stretch(rows: Vec<Row>, what: str) -> (u64, u64) fails { Error } {
+    let group = group_of(what)
+    let from: Option<u64> = .None
+    for i in 0..rows.len() {
+        let u = rows[i].uri
+        if group.is_empty() {
+            if u == what { return (i, i + 1) }
+        } else if group_of(u) == group {
+            if u.starts_with("spotify:start-group:") { from = .Some(i) } else if from is .Some(a) { return (a, i + 1) }
+        }
+    }
+    fail .NotFound { what: "\"$what\" in your library" }
+}
+
+priv fn slot_index(rows: Vec<Row>, to: Slot) -> u64 fails { Error } {
+    match to {
+        .Top => 0,
+        .End => rows.len(),
+        .Before(x) => stretch(rows, x)?.0,
+        .After(x) => stretch(rows, x)?.1,
+        .Inside(x) => {
+            if group_of(x).is_empty() { fail .Refused { why: "only folders hold playlists" } }
+            stretch(rows, x)?.1 - 1
+        },
+    }
+}
+
+/// Moves a playlist, or a folder with everything in it, to another place in the library.
+pub fn Session.arrange(mut s: Session, what: str, to: Slot) -> Undo needs { World } fails { Error } {
+    if s.config.route is .WebApi { fail .NoApp }
+    let (all, _) = root_list(mut s)?
+    let (from, end) = stretch(all.rows, what)?
+    let at = slot_index(all.rows, to)?
+    if at > from && at < end { fail .Refused { why: "a folder can not go into itself" } }
+    if at == from || at == end { return .Nothing }
+    let which = [i for i in from..end]
+    let runs = runs_of(all.rows, which)
+    change_by(mut s, .Client, .None, mut all, .Move { picks: [pick_at(all.rows, i) for i in which], place: place_at(all.rows, at, which), block: true })?
+    .Arrange { runs }
+}
+
+priv fn undo_arrange(mut s: Session, runs: Vec<Run>) -> Undo needs { World } fails { Error } {
+    let (all, _) = root_list(mut s)?
+    let now: Vec<u64> = []
+    for r in runs { for x in r.rows { if find_pick(all.rows, Pick { row: x.clone(), copy: 0, copies: 1 }) is .At(i) { now.push(i) } } }
+    now.sort()
+    let again = runs_of(all.rows, now)
+    for r in runs {
+        change_by(mut s, .Client, .None, mut all, .Move { picks: [Pick { row: x.clone(), copy: 0, copies: 1 } for x in r.rows], place: r.place, block: true })?
+    }
+    .Arrange { runs: again }
+}
+
+/// Makes an empty folder; its address and what undoes it.
+pub fn Session.new_folder(mut s: Session, name: str, to: Slot = .Top) -> (str, Undo) needs { World } fails { Error } {
+    if name.trim().is_empty() { fail .Refused { why: "a folder needs a name" } }
+    if s.config.route is .WebApi { fail .NoApp }
+    let (all, _) = root_list(mut s)?
+    let group = std.enc.hex_str(random(8)?)
+    let day = now_ms()
+    let rows: Vec<Row> = [Row { uri: group_start(group, name), added_ms: day }, Row { uri: "spotify:end-group:$group", added_ms: day }]
+    let at = slot_index(all.rows, to)?
+    change_by(mut s, .Client, .None, mut all, .Add { rows: rows.clone(), place: place_at(all.rows, at, []) })?
+    (folder_uri(s, group), .Take { list: .None, rows })
+}
+
+pub fn Session.rename_folder(mut s: Session, folder: str, name: str) -> Undo needs { World } fails { Error } {
+    if name.trim().is_empty() { fail .Refused { why: "a folder needs a name" } }
+    if s.config.route is .WebApi { fail .NoApp }
+    let (all, _) = root_list(mut s)?
+    let (at, _) = stretch(all.rows, folder)?
+    let bits = all.rows[at].uri.split(":")
+    let old = ""
+    std.enc.push_percent_decode_form_lossy(mut old, bits[bits.len() - 1])
+    change_by(mut s, .Client, .None, mut all, .Retitle { group: group_of(folder), name: name.clone(), spare: std.enc.hex_str(random(8)?) })?
+    .FolderName { folder: folder.clone(), name: old }
+}
+
+/// Takes a folder away and leaves what was in it where it was. (Spotify's own programs delete its playlists too.)
+pub fn Session.drop_folder(mut s: Session, folder: str) -> Undo needs { World } fails { Error } {
+    if s.config.route is .WebApi { fail .NoApp }
+    let (all, _) = root_list(mut s)?
+    let (from, end) = stretch(all.rows, folder)?
+    if group_of(folder).is_empty() { fail .Refused { why: "that is not a folder" } }
+    let which: Vec<u64> = [from, end - 1]
+    let runs = runs_of(all.rows, which)
+    change_by(mut s, .Client, .None, mut all, .Remove { picks: [pick_at(all.rows, i) for i in which] })?
+    .Put { list: .None, runs }
+}
+
+// ---- pins, days and plays
+
+/// Something in the library: a playlist, folder, album, artist, show, or Liked Songs and the like. `uri` is its address,
+/// not always one that `Uri` knows: `LIKED_SONGS`, `Folder.uri`.
+pub struct Entry {
+    pub uri: str
+    pub pinned: bool = false
+    /// When it was added and when last played from, on any device; 0 when Spotify does not say.
+    pub added_ms: i64 = 0
+    pub played_ms: i64 = 0
+}
+
+/// The address of Liked Songs in the library.
+pub const LIKED_SONGS: str = "spotify:collection:tracks"
+priv const DOING_ENTRIES: str = "reading your library"
+
+/// Everything in the library, in folders too, with its pin and days: what "Recents" and "Recently added" sort by. The
+/// pinned ones come first. One question for every 50 things. When Spotify does
+/// not know that question any more, it comes from the library's lists, without pins.
+pub fn Session.entries(mut s: Session) -> Vec<Entry> needs { World } fails { Error } {
+    if !(s.config.route is .WebApi) {
+        try { return graph_entries(mut s, false)? } catch { e => {
+            if !e.is_way_bound() { fail e }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    pieced_entries(mut s)?
+}
+
+priv fn library_page(mut s: Session, from: u64) -> std.json.Value needs { World } fails { Error } {
+    graph(mut s, "libraryV3", "{\"filters\":[],\"order\":null,\"textFilter\":null,\"features\":[\"LIKED_SONGS\",\"YOUR_EPISODES_V2\",\"PRERELEASES\",\"PRERELEASES_V2\",\"EVENTS\"],\"limit\":50,\"offset\":$from,\"flatten\":true,\"expandedFolders\":[],\"folderUri\":null,\"includeFoldersWhenFlattening\":true}", DOING_ENTRIES)?
+}
+
+/// `pins` stops after the pinned ones, which Spotify puts first.
+priv fn graph_entries(mut s: Session, pins: bool) -> Vec<Entry> needs { World } fails { Error } {
+    let out: Vec<Entry> = []
+    let list = "data/me/libraryV3"
+    for turn in 0u64..200 {
+        let v = library_page(mut s, turn * 50)?
+        if dig(v, "$list/items") is .None { fail .Garbled { doing: DOING_ENTRIES, why: "it holds no library (${text_at(v, "$list/__typename")})" } }
+        let n = count_at(v, "$list/items")
+        for i in 0..n {
+            let x = "$list/items/$i"
+            let uri = text_at(v, "$x/item/_uri")
+            if uri.is_empty() { uri = text_at(v, "$x/item/data/uri") }
+            let pinned = flag_at(v, "$x/pinned")
+            if pins && !pinned { return out }
+            if !uri.is_empty() { out.push(Entry { uri, pinned, added_ms: iso_ms(text_at(v, "$x/addedAt/isoString")), played_ms: iso_ms(text_at(v, "$x/playedAt/isoString")) }) }
+        }
+        if n == 0 || (turn + 1) * 50 >= number_at(v, "$list/totalCount") { break }
+    }
+    if pins { return out }
+    let first = [x.clone() for x in out if x.pinned]
+    for x in out { if !x.pinned { first.push(x.clone()) } }
+    first
+}
+
+/// The same from the lists and sets that hold it. They do not tell of pins, nor of the last play of Liked Songs.
+priv fn pieced_entries(mut s: Session) -> Vec<Entry> needs { World } fails { Error } {
+    let out: Vec<Entry> = []
+    let lib = s.library()?
+    // Liked Songs has no day; it is always there.
+    out.push(Entry { uri: LIKED_SONGS })
+    for x in lib.lists { out.push(Entry { uri: x.uri.text(), added_ms: x.added_ms }) }
+    for x in lib.folders { out.push(Entry { uri: x.uri.clone(), added_ms: x.added_ms }) }
+    for kind in [Kind.Album, Kind.Artist, Kind.Show] { for r in s.saved(kind)? { out.push(Entry { uri: r.uri.clone(), added_ms: r.added_ms }) } }
+    try {
+        for r in s.recently_played()? {
+            let text = r.uri.text()
+            for i in 0..out.len() { if out[i].uri == text && out[i].played_ms < r.at_ms { out[i].played_ms = r.at_ms } }
+        }
+    } catch { e => Journal.note("without the days of playing: ${e.message()}") }
+    out
+}
+
+/// The addresses of what is pinned, in Spotify's order.
+pub fn Session.pins(mut s: Session) -> Vec<str> needs { World } fails { Error } {
+    if s.config.route is .WebApi { fail .NoApp }
+    [x.uri.clone() for x in graph_entries(mut s, true)?]
+}
+
+/// Pins a playlist, folder, album, artist or show of the library, or `LIKED_SONGS`. Spotify allows only a few.
+pub fn Session.pin(mut s: Session, what: str) -> Undo needs { World } fails { Error } { set_pin(mut s, what, true)? }
+
+/// The undo pins it again, but among the pins it may then stand elsewhere.
+pub fn Session.unpin(mut s: Session, what: str) -> Undo needs { World } fails { Error } { set_pin(mut s, what, false)? }
+
+priv fn set_pin(mut s: Session, what: str, on: bool) -> Undo needs { World } fails { Error } {
+    if s.pins()?.contains(what) == on { return .Nothing }
+    graph_pin(mut s, what, on)?
+    .Pinned { what: what.clone(), on: !on }
+}
+
+/// What the question calls it: Spotify wants the person's name in the address of Liked Songs here.
+priv fn pin_name(user: str, what: str) -> str {
+    if what != LIKED_SONGS { return what.clone() }
+    let me = ""
+    std.enc.push_percent(mut me, user, .Component)
+    "spotify:user:$me:collection"
+}
+
+priv fn graph_pin(mut s: Session, what: str, on: bool) needs { World } fails { Error } {
+    let doing = if on { "pinning it" } else { "unpinning it" }
+    let v = graph(mut s, if on { "pinLibraryItem" } else { "unpinLibraryItem" }, "{\"pinnableItemUri\":${quoted(pin_name(s.account.user, what))}}", doing)?
+    if !on { return }
+    match text_at(v, "data/pinItemInLibrary/pinResult") {
+        "SUCCESSFUL" => {},
+        "FAILED_ITEM_LIMIT_REACHED" => fail .Refused { why: "Spotify allows ${std.num.max(number_at(v, "data/pinItemInLibrary/pinLimit"), 1)} pins; take one away first" },
+        "FAILED_ITEM_IN_FOLDER" => fail .Refused { why: "Spotify does not pin what is in a folder" },
+        "FAILED_NOT_IN_YOUR_LIBRARY" => fail .Refused { why: "it is not in your library" },
+        "FAILED_ITEM_NOT_SUPPORTED" => fail .Refused { why: "Spotify does not pin such things" },
+        x => fail .Garbled { doing: doing.clone(), why: "it says \"$x\"" },
+    }
+}

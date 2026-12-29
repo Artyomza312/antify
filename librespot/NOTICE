@@ -1,0 +1,34 @@
+This package is a rewrite in Blood of parts of these projects, all under the MIT License. Its protocol, constants,
+message layouts and order of steps come from them.
+
+librespot (https://github.com/librespot-org/librespot)
+  Copyright (c) 2015 Paul Lietar
+librespot, the fork of Spotifast (https://github.com/crmne/librespot, commit 87687cb): the pacing of song keys and more
+Spotifast (https://github.com/crmne/spotifast): the browser sign-in and what Spotify allows today
+  Copyright (c) 2026 Carmine Paolino
+Psst (https://github.com/jpochyla/psst): named queries
+  Copyright (c) 2020 Jan Pochyla
+SpotifyScraper (https://github.com/AliAkhtari78/SpotifyScraper): the search query and the form of its answers
+  Copyright (c) 2025 Ali Akhtari
+shannon (https://crates.io/crates/shannon): the cipher
+  Copyright (c) 2016 Paul Lietar
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

@@ -1,0 +1,24 @@
+/// The small puzzle Spotify's token servers may set before they answer.
+namespace librespot
+
+/// A 16-byte suffix that makes SHA-1(prefix + suffix) end in `bits` zero bits (seen from byte 20 back),
+/// counting up from a start that `context` gives. `.None` after `tries`.
+@overflow(wrap)
+pub fn solve_hashcash(context: [u8], prefix: [u8], bits: u32, tries: u64) -> Option<[u8; 16]> {
+    let start = std.bytes.load_u64_be(std.crypto.sha1(context), 12)
+    let whole: Vec<u8> = []
+    whole.push_bytes(prefix)
+    let at = whole.len()
+    whole.push_bytes([0u8; 16])
+    for n in 0u64..tries {
+        whole.put_u64_be(at, start + n)
+        whole.put_u64_be(at + 8, n)
+        let end = std.bytes.load_u64_be(std.crypto.sha1(whole), 12)
+        if end.trailing_zeros().to_u32() >= bits {
+            let out: [u8; 16] = [0; 16]
+            for i in 0u64..16 { out[i] = whole[at + i] }
+            return .Some(out)
+        }
+    }
+    .None
+}

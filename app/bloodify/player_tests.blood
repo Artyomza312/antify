@@ -1,0 +1,162 @@
+namespace bloodify
+
+const T: str = "/tmp/bloodify-tests"
+
+/// A player without a device, on two short files: each sample of `ramp` songs tells where it stood.
+priv linear struct Bench { deck: Deck, ring: std.sync.Mutex<Ring>, errands: std.sync.Channel<ToLibrary>, told: std.sync.Channel<Told>, heard: Vec<f32>, now: Now }
+
+priv fn bench() -> Bench { Bench { deck: Deck.new(true), ring: std.sync.Mutex.new(Ring.new()), errands: std.sync.Channel.unbounded(), told: std.sync.Channel.unbounded(), heard: [], now: Now {} } }
+
+priv fn Bench.end(move b: Bench) needs { DeckWorld } {
+    let Bench { deck, ring, errands, told, .. } = move b
+    Deck.close(move deck)
+    let _ = std.sync.Mutex.into_inner(move ring)
+    std.sync.Channel.release(move errands)
+    std.sync.Channel.release(move told)
+}
+
+priv fn Bench.say(mut b: Bench, move o: Order) needs { DeckWorld } { let _ = b.deck.take(.Order { o, nth: 0 }, b.ring, b.errands, b.told) }
+
+/// Lets `ms` pass, ten at a time.
+priv fn Bench.run(mut b: Bench, ms: u64) needs { DeckWorld } {
+    for _ in 0..ms / 10 {
+        b.now = b.deck.turn(b.ring, b.errands, b.told)
+        b.deck.pull(441)
+        for x in b.deck.pulled { b.heard.push(x) }
+    }
+    b.now = b.deck.turn(b.ring, b.errands, b.told)
+}
+
+priv fn Bench.tales(b: Bench) -> Vec<Told> {
+    let out: Vec<Told> = []
+    let _ = b.told.drain(mut out)
+    out
+}
+
+/// A WAV file whose left channel counts frames, from `from`, in steps of 1/32768; the right one says which song.
+priv fn counting(name: str, frames: u64, from: u64, mark: i16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le((36 + frames * 4).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(44_100)
+    b.push_u32_le(176_400)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le((frames * 4).to_u32())
+    for i in 0..frames {
+        b.push_u16_le(((i + from) % 16_000 + 1).to_u16())
+        b.push_u16_le(mark.to_u16())
+    }
+    std.sys.Fs.make_dir_all(T)?
+    std.sys.Fs.write("$T/$name", b.into_vec())?
+}
+
+priv fn left(b: Bench, i: u64) -> i64 { std.f32.round(b.heard[i * 2] * 32768.0).to_i64() }
+priv fn right(b: Bench, i: u64) -> i64 { std.f32.round(b.heard[i * 2 + 1] * 32768.0).to_i64() }
+
+test "one song goes into the next without a frame between them or lost" {
+    provide { std.sys.Host, sound.Mac, librespot.MacCalls, librespot.Web.Mac, librespot.Disk.None, librespot.Journal.Quiet } {
+        counting("a.wav", 40_000, 0, 100)?
+        counting("b.wav", 40_000, 0, 200)?
+        let b = bench()
+        b.say(.Volume(1.0))
+        b.say(.Play { ticket: 1, uri: "file:$T/a.wav", from_ms: 0, paused: false })
+        b.say(.Ready { ticket: 2, uri: "file:$T/b.wav" })
+        b.run(1500)
+        let tales = b.tales()
+        assert tales == [.Started { ticket: 1, ms: b.deck.took_ms }, .Followed(2)]
+        assert b.now.ticket == 2
+        // The last frame of the first song is followed by the first of the second.
+        let seam: u64 = 0
+        for i in 1..b.heard.len() / 2 { if right(b, i) == 200 && right(b, i - 1) == 100 { seam = i } }
+        assert seam > 0
+        assert left(b, seam - 1) == 39_999 % 16_000 + 1 && left(b, seam) == 1
+        // The place counts from the second song's start.
+        let ms = b.now.ms
+        assert ms > 400 && ms < 700
+        b.run(1000)
+        assert b.tales() == [.Ended(2)]
+        b.end()
+    }
+}
+
+test "seeking lands on the frame, pausing holds it, the ring has what is heard" {
+    provide { std.sys.Host, sound.Mac, librespot.MacCalls, librespot.Web.Mac, librespot.Disk.None, librespot.Journal.Quiet } {
+        counting("c.wav", 400_000, 0, 100)?
+        let b = bench()
+        b.say(.Volume(1.0))
+        b.say(.Play { ticket: 1, uri: "file:$T/c.wav", from_ms: 0, paused: false })
+        b.run(300)
+        b.say(.Seek(5_000))
+        b.run(20)
+        b.heard = []
+        b.run(400)
+        let last = b.heard.len() / 2 - 1
+        let frame = left(b, last) - 1
+        // 5 s are frame 220,500, and it has played on since.
+        assert frame > 220_500 % 16_000 && frame < 220_500 % 16_000 + 20_000
+        assert b.now.ms > 5_200 && b.now.ms < 5_500
+        let part: Vec<f32> = []
+        let first = b.ring.with { mut r => r.part(b.now.heard - 100, b.now.heard, mut part) }
+        assert first == b.now.heard - 100 && part.len() == 200
+        assert std.f32.round(part[198] * 32768.0).to_i64() == (220_500 + b.now.heard.to_i64() - 1) % 16_000 + 1
+        b.say(.Pause)
+        b.run(100)
+        let at = b.now.ms
+        b.run(300)
+        assert b.now.ms == at && !b.now.playing
+        b.say(.Resume)
+        b.run(200)
+        assert b.now.ms > at
+        b.end()
+    }
+}
+
+test "a file that is gone is told, and the next order still plays" {
+    provide { std.sys.Host, sound.Mac, librespot.MacCalls, librespot.Web.Mac, librespot.Disk.None, librespot.Journal.Quiet } {
+        counting("d.wav", 20_000, 0, 100)?
+        let b = bench()
+        b.say(.Play { ticket: 1, uri: "file:$T/none.wav", from_ms: 0, paused: false })
+        b.run(30)
+        assert b.tales()[0] is .Failed { ticket: 1, .. }
+        b.say(.Play { ticket: 2, uri: "file:$T/d.wav", from_ms: 0, paused: false })
+        b.run(100)
+        assert b.tales() == [.Started { ticket: 2, ms: b.deck.took_ms }]
+        assert b.deck.took_ms < 100
+        b.end()
+    }
+}
+
+test "a song made ready ahead waits without a sound, and plays from its place in the first moment" {
+    provide { std.sys.Host, sound.Mac, librespot.MacCalls, librespot.Web.Mac, librespot.Disk.None, librespot.Journal.Quiet } {
+        counting("p.wav", 44_100, 0, 7)?
+        let b = bench()
+        b.say(.Volume(1.0))
+        let uri = "file:$T/p.wav"
+        let _ = b.deck.take(.Prime { uri: uri.clone(), ms: 300 }, b.ring, b.errands, b.told)
+        b.run(200)
+        assert !b.now.playing && b.heard.all({ x => x == 0.0 })
+        assert b.deck.nap() > 1_000_000_000
+        // The same again changes nothing; another place does.
+        let turn = b.now.turn
+        let _ = b.deck.take(.Prime { uri: uri.clone(), ms: 300 }, b.ring, b.errands, b.told)
+        assert b.deck.turn(b.ring, b.errands, b.told).turn == turn
+        let _ = b.deck.take(.Prime { uri: uri.clone(), ms: 500 }, b.ring, b.errands, b.told)
+        b.run(50)
+        b.heard = []
+        b.say(.Play { ticket: 5, uri: uri.clone(), from_ms: 500, paused: false })
+        b.run(100)
+        assert b.now.ticket == 5 && b.now.playing && b.now.ms >= 500
+        assert right(b, 1000) == 7
+        assert left(b, 1000) - 1 >= 22_050 % 16_000 && left(b, 1000) - 1 <= 22_050 % 16_000 + 1000
+        // Nothing may take the place of what plays.
+        let _ = b.deck.take(.Prime { uri, ms: 0 }, b.ring, b.errands, b.told)
+        assert b.deck.turn(b.ring, b.errands, b.told).ticket == 5
+        b.end()
+    }
+}

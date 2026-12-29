@@ -1,0 +1,158 @@
+/// The other way: Spotify's official Web API with the person's own app. Stable for library, search and edits, but
+/// closed for new apps on Spotify's own playlists and other people's.
+namespace librespot
+
+/// The person's own app and the pass that renews our tokens for it.
+priv struct AppGrant { priv client: str, priv refresh: std.Redacted<str> }
+
+/// The return address must be registered in the app exactly so. It is the one Spotifast asks for, so an app made for
+/// Spotifast serves as it is.
+pub const APP_RETURN: str = "http://127.0.0.1:8989/login"
+priv const APP_PORT: u16 = 8989
+
+priv const APP_SCOPES: str = "playlist-modify-private playlist-modify-public playlist-read-collaborative playlist-read-private user-follow-modify user-follow-read user-library-modify user-library-read user-modify-playback-state user-read-playback-position user-read-playback-state user-read-private user-read-recently-played user-top-read"
+
+/// Whether `id` looks like the Client ID of a Spotify app: 32 hexadecimal digits.
+pub fn is_client_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for b in std.bytes.of_str(id) { if std.enc.hex_nibble(b) is .None { return false } }
+    true
+}
+
+/// The Client ID of the app in use.
+pub fn Session.app(s: Session) -> Option<str> {
+    if s.app is .Some(a) { .Some(a.client.clone()) } else { .None }
+}
+
+/// Takes the app the person just agreed to in the browser (`BrowserLogin.for_app`), after a look whether the same
+/// account did so. Kept in the Keychain with the sign-in.
+pub fn Session.take_app(mut s: Session, move b: BrowserLogin) needs { World } fails { Error } {
+    let client = b.client.clone()
+    let t = finish_login(move b, 10)?
+    if t.refresh.is_empty() { fail .Garbled { doing: "signing in to your app", why: "there is no lasting pass in it" } }
+    let old = s.app.clone()
+    s.app = .Some(AppGrant { client, refresh: std.Redacted.new(t.refresh.clone()) })
+    s.app_token = .Some(Token { text: std.Redacted.new(t.access.clone()), until: token_end(std.sys.Clock.now(), t.lasts) })
+    s.app_calm = 0
+    let me: Result<str, Error> = try {
+        let v = web(mut s, .Get, "/me", "", "signing in to your app")?
+        text_at(v, "id")
+    }
+    let wrong: Option<Error> = match me {
+        .Err(e) => .Some(e.clone()),
+        .Ok(id) => if id == s.account.user { .None } else { .Some(.Refused { why: "the browser was signed in to another account than spot is" }) },
+    }
+    if wrong is .Some(e) {
+        s.app = old
+        s.app_token = .None
+        fail e
+    }
+    session_keep(s)?
+}
+
+/// Forgets the app.
+pub fn Session.drop_app(mut s: Session) needs { Vault } fails { Error } {
+    s.app = .None
+    s.app_token = .None
+    session_keep(s)?
+}
+
+priv fn app_token(mut s: Session) -> str needs { World } fails { Error } {
+    if token_text(s.app_token, std.sys.Clock.now()) is .Some(t) { return t }
+    let doing = "renewing the pass for your app"
+    // Each pass serves once, and the player and `spot` share it: the one in the Keychain is the newest.
+    let kept: Option<Kept> = try { if Vault.load()? is .Some(b) { kept_from(b) } else { .None } } catch { e => {
+        Journal.note("going on with the pass we have: ${e.message()}")
+        .None
+    } }
+    if kept is .Some(k) {
+        if k.app is .Some(new) { if s.app is .Some(old) { if new.client == old.client { s.app = .Some(new.clone()) } } }
+    }
+    let .Some(a) = s.app.clone() else { fail .NoApp }
+    let form = "grant_type=refresh_token&client_id=${a.client}&refresh_token="
+    std.enc.push_percent(mut form, a.refresh.expose().to_owned(), .Component)
+    let t = token_request(form, doing)?
+    s.app_token = .Some(Token { text: std.Redacted.new(t.access.clone()), until: token_end(std.sys.Clock.now(), t.lasts) })
+    if !t.refresh.is_empty() {
+        s.app = .Some(AppGrant { client: a.client.clone(), refresh: std.Redacted.new(t.refresh.clone()) })
+        session_keep(s)?
+    }
+    t.access.clone()
+}
+
+@derive(Copy)
+priv enum Method { Get, Post, Put, Delete }
+priv fn Method.word(m: Method) -> str { match m { .Get => "GET", .Post => "POST", .Put => "PUT", .Delete => "DELETE" } }
+
+/// One question to the Web API, `path` from "/me" on, `body` JSON or "". Changes are told apart from surely not done.
+priv fn web_tell(mut s: Session, method: Method, path: str, body: str, doing: str) -> Told needs { World } fails { Error } {
+    if s.app is .None { fail .NoApp }
+    let renewed = false
+    for _ in 0u64..4 {
+        rest_or_fail(s.app_calm)?
+        let token = app_token(mut s)?
+        let headers: Vec<(str, str)> = [("Authorization", "Bearer $token"), ("Accept", "application/json")]
+        if !body.is_empty() { headers.push(("Content-Type", "application/json")) }
+        let got: Result<Response, Error> = try fetch(Request { method: method.word(), url: "https://api.spotify.com/v1$path", headers, body: std.bytes.of_str(body) }, doing)
+        match got {
+            .Err(e) => return .Unsure(e.clone()),
+            .Ok(r) => {
+                if r.status >= 200 && r.status < 300 { return .Done(r.body.clone()) }
+                if r.status == 401 && !renewed {
+                    renewed = true
+                    s.app_token = .None
+                    continue
+                }
+                if r.status == 429 {
+                    s.app_calm = std.sys.Clock.now() + std.num.max(r.retry_after, 1) * SECOND
+                    continue
+                }
+                let e: Error = .Http { doing: doing.clone(), status: r.status }
+                if r.status >= 500 || r.status == 408 { return .Unsure(e) }
+                fail e
+            },
+        }
+    }
+    fail .Busy { seconds: 5 }
+}
+
+/// A question that changes nothing, so it may be asked again.
+priv fn web(mut s: Session, method: Method, path: str, body: str, doing: str) -> std.json.Value needs { World } fails { Error } {
+    let last: Error = .Network { doing: doing.clone(), why: "nobody answered" }
+    for turn in 0u64..3 {
+        match web_tell(mut s, method, path, body, doing)? {
+            .Done(b) => {
+                if b.is_empty() { return .Null }
+                return try { std.json.Value.parse_bytes(b)? } catch { std.json.Bad { .. } => fail .Garbled { doing: doing.clone(), why: "it is not the JSON we expected" } }
+            },
+            .Unsure(e) => { last = e.clone() },
+        }
+        std.sys.Clock.sleep(std.time.millis(400 * (turn + 1).to_i64()))
+    }
+    fail last
+}
+
+/// All pages of a list, `path` without its limits. `most` ends it early.
+priv fn web_pages(mut s: Session, path: str, page: u64, most: u64, doing: str) -> Vec<std.json.Value> needs { World } fails { Error } {
+    let out: Vec<std.json.Value> = []
+    let from: u64 = 0
+    let mark = if path.contains("?") { "&" } else { "?" }
+    while from < most {
+        let v = web(mut s, .Get, "$path${mark}limit=$page&offset=$from", "", doing)?
+        let n = count_at(v, "items")
+        let total = number_at(v, "total")
+        out.push(v)
+        from += page
+        if n == 0 || from >= total { break }
+    }
+    out
+}
+
+/// The ways to try, in their order, when the session is best at it (`client_first`) or the Web API is.
+priv fn ways(s: Session, client_first: bool) -> Vec<Route> {
+    match s.config.route {
+        .Client => [.Client],
+        .WebApi => [.WebApi],
+        .Best => if s.app is .None { [.Client] } else if client_first { [.Client, .WebApi] } else { [.WebApi, .Client] },
+    }
+}

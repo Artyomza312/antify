@@ -1,0 +1,805 @@
+/// One signed-in session: the line to an access point, kept alive and made again when it drops, and the tokens
+/// for Spotify's web servers. Its calls wait for their answers, so give it a thread of its own.
+namespace librespot
+
+pub struct Config {
+    /// The modulus access points sign with. Only a test changes it.
+    pub access_point_key: str = SPOTIFY_KEY
+    /// Which way library, search and edits go. Only a test or `selftest` changes it.
+    pub route: Route = .Best
+}
+
+/// The two ways to a person's library: the session of Spotify's own programs, or the official Web API with the
+/// person's own app. `Best` takes the better one for each thing and falls over to the other.
+@derive(Copy, Eq, Show)
+pub enum Route { Best, Client, WebApi }
+
+/// What Spotify said about the account.
+pub struct Account {
+    pub user: str
+    /// Two letters, "" until Spotify said it.
+    pub country: str
+    /// "premium", "open", ..
+    pub plan: str
+    pub catalogue: str
+    /// The account hides explicit songs.
+    pub hides_explicit: bool
+}
+
+/// What we keep in the Keychain.
+priv struct Kept { priv credential: Credential, priv device: str, priv app: Option<AppGrant> = .None }
+
+@derive(Copy)
+priv enum Alive {
+    /// Spotify should ping us.
+    AwaitPing
+    /// It did; we answer in a minute.
+    OwePong
+    /// We did; it should say so.
+    AwaitAck
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv struct Token { priv text: std.Redacted<str>, priv until: u64 }
+
+/// The answer to one Mercury request, as it comes in.
+priv struct Mail { priv seq: u64, priv parts: Vec<Vec<u8>>, priv partial: bool, priv done: bool }
+
+@derive(Copy)
+priv struct Wanted { priv song: Id, priv file: [u8; 20] }
+
+pub linear struct Session {
+    priv config: Config
+    priv credential: Credential
+    priv device: str
+    priv line: Option<Line>
+    priv account: Account
+    priv told_plan: bool
+    /// The plan could not be used: found on a line, and final.
+    priv alive: Alive
+    priv due: u64
+    /// When a lost line may be tried again, and how often that failed.
+    priv retry_at: u64
+    priv failures: u64
+    // Access points and web servers still to try.
+    priv points: Vec<(str, u16)>
+    priv servers: Vec<str>
+    priv client_token: Option<Token>
+    priv access_token: Option<Token>
+    // Song keys: the last number used, its answer, and how to pace the next.
+    /// The person's own Spotify app, and until when each way must rest after "too many requests".
+    priv app: Option<AppGrant>
+    priv app_token: Option<Token>
+    priv app_calm: u64
+    priv client_calm: u64
+    priv graph_calm: u64
+    /// Named queries that Spotify did not know any more.
+    priv lost_queries: Vec<str>
+    /// When it was opened, for the journal.
+    priv began: u64
+    /// Until when the country and the plan may still come.
+    priv plan_until: u64
+    /// The song that will be wanted first: its key is asked for as soon as we are signed in.
+    priv first: Option<Wanted>
+    /// Whose key was asked for ahead.
+    priv asked: Option<Wanted>
+    /// Whether the tokens will be needed at once; their first requests, 0 for none.
+    priv hurry: bool
+    priv client_early: u64
+    priv login_early: u64
+    /// Whether the servers were remembered from the last time, since when, and the question for new ones.
+    priv recalled: bool
+    priv servers_day: i64
+    priv look: u64
+    /// The songs opened last.
+    priv opened: Vec<Opened>
+    /// Album covers for playlists without a picture, with the state they were looked up for.
+    priv mosaics: Map<Uri, (Vec<u8>, Vec<str>)>
+    priv live: Live
+    priv key_seq: u32
+    priv key_answer: Option<Option<[u8; 16]>>
+    priv key_sent: u64
+    priv key_wait_until: u64
+    priv key_refusals: u64
+    /// Whether Spotify has given a key since the sign-in, and its reason for the last refusal.
+    priv key_given: bool
+    priv key_code: (u8, u8)
+    priv mail_seq: u64
+    priv mail: Option<Mail>
+}
+
+// ---- what is kept
+
+priv fn kept_bytes(k: Kept) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_uint32(1, 1)
+    w.present_string(2, k.credential.user)
+    w.present_uint32(3, k.credential.form)
+    let secret = k.credential.secret.expose().view_of()
+    w.present_bytes(4, secret)
+    w.present_string(5, k.device)
+    if k.app is .Some(a) {
+        w.present_string(6, a.client)
+        w.present_string(7, a.refresh.expose().to_owned())
+    }
+    w.finish()
+}
+
+priv fn kept_from(data: [u8]) -> Option<Kept> {
+    let user = ""
+    let device = ""
+    let form: u32 = 0
+    let secret: Vec<u8> = []
+    let client = ""
+    let refresh = ""
+    for p in parts(data, "") ?? [] {
+        match p.n {
+            2 => { user = words(cut(data, p)) },
+            3 => { form = p.value.to_u32() },
+            4 => { secret = owned(cut(data, p)) },
+            5 => { device = words(cut(data, p)) },
+            6 => { client = words(cut(data, p)) },
+            7 => { refresh = words(cut(data, p)) },
+            _ => {},
+        }
+    }
+    if user.is_empty() || secret.is_empty() || device.is_empty() { return .None }
+    let app: Option<AppGrant> = if client.is_empty() || refresh.is_empty() { .None } else { .Some(AppGrant { client, refresh: std.Redacted.new(refresh) }) }
+    .Some(Kept { credential: Credential { user, form, secret: std.Redacted.new(move secret) }, device, app })
+}
+
+/// Who is signed in on this Mac, without asking Spotify.
+pub fn signed_in_as() -> Option<str> needs { Vault } fails { Error } {
+    let .Some(data) = Vault.load()? else { return .None }
+    let .Some(k) = kept_from(data) else { return .None }
+    .Some(k.credential.user.clone())
+}
+
+/// Forgets the sign-in on this Mac.
+pub fn sign_out() needs { Vault } fails { Error } { Vault.erase()? }
+
+// ---- opening
+
+/// A session from the sign-in this Mac keeps. With `first`, the song that `Session.song` will be asked for at once, it
+/// does not wait for the country and the plan, and has the song's key and what else it needs on their way already. A plan
+/// that is not Premium then shows in the next call.
+pub fn Session.open(move config: Config = Config {}, first: Option<Uri> = .None, quality: Quality = .High) -> Session needs { World } fails { Error } {
+    let began = std.sys.Clock.now()
+    let .Some(data) = Vault.load()? else { fail .SignedOut }
+    let .Some(k) = kept_from(data) else { fail .SignedOut }
+    let device = k.device.clone()
+    let s = session_new(move config, k.credential.clone(), move device, k.app.clone(), began)
+    step(s, "Keychain read")
+    if first is .Some(u) {
+        let facts = facts_of(s, u, quality)
+        if facts is .Some(f) { s.first = .Some(Wanted { song: u.id, file: f.file.id }) }
+        s.hurry = if facts is .Some(f) { !looks_whole(f.file.id) } else { true }
+        step(s, if facts is .None { "nothing known of the first song" } else if s.hurry { "the first song is known" } else { "the first song is on the disk" })
+        tokens_ahead(mut s)
+    }
+    session_begin(move s)?
+}
+
+/// The first session, from the token of the browser sign-in. What it needs later is kept in the Keychain.
+pub fn Session.first(move token: str, move config: Config = Config {}) -> Session needs { World } fails { Error } {
+    let device = std.enc.hex_str(random(20)?)
+    let c = Credential { form: 3, secret: std.Redacted.new(std.bytes.of_str(token)) }
+    let s = session_begin(session_new(move config, move c, move device, .None, std.sys.Clock.now()))?
+    try {
+        // Signing in anew keeps the person's own app, if it is the same person's.
+        // Not being let to read the old entry must not stand in the way of a new one.
+        let before = try { Vault.load()? } catch { e => {
+            Journal.note("the old sign-in could not be read: ${e.message()}")
+            .None
+        } }
+        if before is .Some(old) {
+            if kept_from(old) is .Some(k) {
+                if k.credential.user == s.credential.user { s.app = k.app.clone() }
+            }
+        }
+        session_keep(s)?
+    } catch { e => {
+        s.close()
+        fail e
+    } }
+    Journal.note("the sign-in is kept in the Keychain")
+    s
+}
+
+/// What `check_reach` found.
+pub struct Reach {
+    pub point: str
+    /// How many bytes the client token has, and the seconds it lasts.
+    pub token_bytes: u64
+    pub token_lasts: u64
+}
+
+/// Tries what can be tried without a sign-in: one access point as far as the exchange of keys, with its signature,
+/// and the server for client tokens. Nothing of it is kept.
+pub fn check_reach(config: Config = Config {}) -> Reach needs { World } fails { Error } {
+    let (points, _, _) = resolve()
+    let (host, port) = points[0]
+    let line = Line.open(host, port, config.access_point_key)?
+    line.close()
+    let (token, lasts) = new_client_token(std.enc.hex_str(random(20)?))?
+    Reach { point: "$host:$port", token_bytes: token.len(), token_lasts: lasts }
+}
+
+/// Puts what the next session needs into the Keychain.
+priv fn session_keep(s: Session) needs { Vault } fails { Error } {
+    Vault.save(kept_bytes(Kept { credential: s.credential.clone(), device: s.device.clone(), app: s.app.clone() }))?
+}
+
+priv fn session_new(move config: Config, move credential: Credential, move device: str, move app: Option<AppGrant>, began: u64) -> Session {
+    let user = credential.user.clone()
+    Session {
+        config, credential, device, line: .None,
+        account: Account { user, country: "", plan: "", catalogue: "premium", hides_explicit: false },
+        told_plan: false, alive: .AwaitPing, due: 0, retry_at: 0, failures: 0, points: [], servers: [],
+        client_token: .None, access_token: .None,
+        app, app_token: .None, app_calm: 0, client_calm: 0, graph_calm: 0, lost_queries: [], opened: [], mosaics: Map.new(), live: Live {},
+        key_seq: 0, key_answer: .None, key_sent: 0, key_wait_until: 0, key_refusals: 0, key_given: false, key_code: (0, 0), mail_seq: 0, mail: .None,
+        began, plan_until: 0, first: .None, asked: .None, hurry: false, client_early: 0, login_early: 0, recalled: false, servers_day: 0, look: 0,
+    }
+}
+
+/// The time since the session was opened, for the journal.
+priv fn step(s: Session, what: str) needs { std.sys.Clock, Journal } { Journal.note("+${(std.sys.Clock.now() - s.began) / 1_000_000} ms: $what") }
+
+priv fn session_begin(move s: Session) -> Session needs { World } fails { Error } {
+    try {
+        session_connect(mut s)?
+    } catch { e => {
+        s.close()
+        fail e
+    } }
+    s
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, Web } {
+    live_drop(mut s.live)
+    for h in [s.client_early, s.login_early, s.look] { if h != 0 { Web.drop(h) } }
+    let Session { line, .. } = move s
+    if move line is .Some(l) { l.close() }
+}
+
+priv fn hang_up(mut s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut s.line, .None)
+    if move old is .Some(l) { l.close() }
+}
+
+priv fn put_line(mut s: Session, move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut s.line, .Some(move l))
+    if move old is .Some(o) { o.close() }
+}
+
+pub fn Session.account(s: Session) -> Account { s.account.clone() }
+
+/// Whether the line to Spotify is up right now.
+pub fn Session.is_online(s: Session) -> bool { s.line is .Some(_) }
+
+/// Chooses the way that library, search and edits go from now on.
+pub fn Session.take_route(mut s: Session, r: Route) { s.config.route = r }
+
+/// Asks Spotify which servers are near. Its own fixed names serve when that fails.
+priv fn resolve() -> (Vec<(str, u16)>, Vec<str>, Vec<str>) needs { Web, Journal } {
+    let doing = "finding Spotify's servers"
+    read_resolved(try fetch(servers_ask(), doing))
+}
+
+priv fn servers_ask() -> Request { Request { url: "https://apresolve.spotify.com/?type=accesspoint&type=dealer&type=spclient", headers: [("User-Agent", USER_AGENT)] } }
+
+priv fn read_resolved(answer: Result<Response, Error>) -> (Vec<(str, u16)>, Vec<str>, Vec<str>) needs { Journal } {
+    let points: Vec<(str, u16)> = []
+    let servers: Vec<str> = []
+    let dealers: Vec<str> = []
+    let doing = "finding Spotify's servers"
+    try {
+        let r = match answer { .Ok(x) => x, .Err(e) => fail e.clone() }
+        if r.status != 200 { fail Error.Http { doing, status: r.status } }
+        for t in read_servers(r.body, "accesspoint")? {
+            let colon = t.find(":") ?? t.len()
+            let port = if colon < t.len() { std.num.parse_u64(t[colon + 1..]) ?? 0 } else { 0 }
+            if port > 0 && port < 65_536 { points.push((t[0..colon].clone(), port.to_u16())) }
+        }
+        servers = read_servers(r.body, "spclient")?
+        dealers = read_servers(r.body, "dealer")?
+    } catch { e => Journal.note("going on with Spotify's fixed names: ${e.message()}") }
+    points.push(("ap.spotify.com", 443))
+    servers.push("spclient.wg.spotify.com:443")
+    dealers.push("dealer.spotify.com:443")
+    (points, servers, dealers)
+}
+
+priv fn read_servers(body: [u8], name: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(body).field(name)?
+        while list.next_elem()? is .Some(x) { out.push(x.as_str()?) }
+    } catch { std.json.Bad { .. } => fail .Garbled { doing: "finding Spotify's servers", why: "it is not the JSON we expected" } }
+    out
+}
+
+priv fn find_servers(mut s: Session) needs { Web, Journal, std.sys.Clock } {
+    let (points, servers, dealers) = resolve()
+    s.live.dealers = dealers
+    s.points = points
+    s.servers = servers
+    s.recalled = false
+    s.servers_day = 0
+    step(s, "Spotify's servers asked for")
+}
+
+/// The note of the access point that served last and of the other servers. Nothing in it is secret.
+priv const SERVERS_NOTE: str = "0000000000000000000000000000000000000000.fact"
+priv const SERVERS_HEAD: str = "servers 1"
+
+/// Takes the servers of the last time; whether there were any.
+priv fn recall_servers(mut s: Session) -> bool needs { Disk } {
+    let lines = std.text.from_utf8_lossy(Disk.note(SERVERS_NOTE)).split("\n")
+    if lines.len() < 5 || lines[0] != SERVERS_HEAD || lines[lines.len() - 1] != "end" { return false }
+    s.servers = []
+    s.live.dealers = []
+    for l in lines {
+        let bits = l.split(" ")
+        if bits.len() == 2 && bits[0] == "day" { s.servers_day = std.num.parse_i64(bits[1]) ?? 0 }
+        if bits.len() == 2 && bits[0] == "server" { s.servers.push(bits[1].clone()) }
+        if bits.len() == 2 && bits[0] == "dealer" { s.live.dealers.push(bits[1].clone()) }
+        if bits.len() == 3 && bits[0] == "point" {
+            let port = std.num.parse_u64(bits[2]) ?? 0
+            if port > 0 && port < 65_536 { s.points.push((bits[1].clone(), port.to_u16())) }
+        }
+    }
+    s.recalled = !s.points.is_empty()
+    s.recalled
+}
+
+priv fn keep_servers(host: str, port: u16, servers: Vec<str>, dealers: Vec<str>) needs { Disk, std.sys.Clock } {
+    let text = "$SERVERS_HEAD\nday ${now_ms() / 86_400_000}\npoint $host $port\n"
+    for x in servers { text.push("server $x\n") }
+    for x in dealers { text.push("dealer $x\n") }
+    text.push("end")
+    Disk.put_note(SERVERS_NOTE, text)
+}
+
+/// Asks for new servers beside everything else when the remembered ones are of another day; they serve the next time.
+priv fn look_for_servers(mut s: Session) needs { Web, Disk, Journal, std.sys.Clock } {
+    if s.look != 0 {
+        if Web.going(s.look) is .Running { return }
+        let h = std.mem.replace(mut s.look, 0)
+        let (points, servers, dealers) = read_resolved(try fetch_end(h, "GET https://apresolve.spotify.com/", "finding Spotify's servers"))
+        // The last of each is only the fixed name.
+        if points.len() > 1 { keep_servers(points[0].0, points[0].1, servers, dealers) }
+    } else if s.recalled && s.servers_day != now_ms() / 86_400_000 {
+        s.recalled = false
+        s.look = Web.start(Request { gentle: true, ..servers_ask() })
+    }
+}
+
+/// Connects and signs in, over as many as six access points. A token is changed for a credential to keep, and the
+/// line is made again with that, as librespot does: a line opened with a token can not do everything.
+priv fn session_connect(mut s: Session) needs { World } fails { Error } {
+    hang_up(mut s)
+    let last: Option<Error> = .None
+    for turn in 0u64..6 {
+        if s.points.is_empty() && (s.recalled || turn > 0 || !recall_servers(mut s)) { find_servers(mut s) }
+        let (host, port) = s.points[0].clone()
+        s.points = s.points.slice(1, s.points.len())
+        try {
+            session_try(mut s, host, port)?
+            if s.told_plan { Journal.note("signed in; plan \"${s.account.plan}\", country \"${s.account.country}\"") }
+            if !s.recalled { keep_servers(host, port, s.servers, s.live.dealers) }
+            s.failures = 0
+            return
+        } catch { e => {
+            hang_up(mut s)
+            // Only another access point can help against these; the rest is final.
+            if !(e.is_passing() || e is .Garbled { .. } || e == refusal(TRY_ANOTHER)) { fail e }
+            Journal.note("access point ${turn + 1} did not do: ${e.message()}")
+            last = .Some(e)
+        } }
+    }
+    fail last ?? .Network { doing: "signing in", why: "no access point answered" }
+}
+
+priv fn session_try(mut s: Session, host: str, port: u16) needs { World } fails { Error } {
+    // One remembered from the last time may be gone: then it must not cost much.
+    let line = if s.recalled { Line.open(host, port, s.config.access_point_key, 1_500_000_000)? } else { open_twice(host, port, s.config.access_point_key)? }
+    put_line(mut s, move line)
+    step(s, "the line is open")
+    tokens_ahead(mut s)
+    if s.credential.form == 3 {
+        let kept = session_login(mut s)?
+        s.credential = move kept
+        s.account.user = s.credential.user.clone()
+        Journal.note("Spotify gave a credential to keep; signing in again with it")
+        hang_up(mut s)
+        let again = open_twice(host, port, s.config.access_point_key)?
+        put_line(mut s, move again)
+    }
+    let kept = session_login(mut s)?
+    s.credential = move kept
+    s.alive = .AwaitPing
+    s.due = std.sys.Clock.now() + 20 * SECOND
+    s.told_plan = false
+    s.key_seq = 0
+    s.mail_seq = 0
+    // The country and the plan come by themselves in the first moments; which songs play depends on them.
+    s.plan_until = std.sys.Clock.now() + 5 * SECOND
+    step(s, "signed in")
+    if s.hurry || s.first is .Some(_) {
+        // Someone waits for a song, so that goes before.
+        if s.first is .Some(w) { key_ahead(mut s, w.song, w.file) }
+        s.first = .None
+        tokens_ahead(mut s)
+        return
+    }
+    settle(mut s)?
+}
+
+/// Waits for the country and the plan, once after every sign-in. The songs that play depend on them.
+priv fn settle(mut s: Session) needs { World } fails { Error } {
+    if s.line is .Some(_) && s.plan_until > 0 {
+        while !knows_account(s) {
+            let now = std.sys.Clock.now()
+            if now >= s.plan_until {
+                Journal.note("the country or the plan did not come; going on without")
+                break
+            }
+            listen(mut s, s.plan_until - now)?
+        }
+        s.plan_until = 0
+        step(s, "country and plan")
+    }
+    premium_only(s)?
+}
+
+priv fn knows_account(s: Session) -> bool { s.told_plan && !s.account.country.is_empty() }
+priv fn premium_only(s: Session) fails { Error } { if !s.account.plan.is_empty() && s.account.plan != "premium" { fail .NeedsPremium } }
+
+priv fn open_twice(host: str, port: u16, key: str) -> Line needs { World } fails { Error } {
+    try { Line.open(host, port, key)? } catch { e => {
+        if !e.is_passing() { fail e }
+        Journal.note("${e.message()} Once more.")
+        Line.open(host, port, key)?
+    } }
+}
+
+priv fn session_login(mut s: Session) -> Credential needs { World } fails { Error } {
+    let .Some(line) = std.mem.replace(mut s.line, .None) else { fail .Network { doing: "signing in", why: "there is no line" } }
+    try {
+        Journal.note("signing in with ${if s.credential.form == 3 { "the token of the browser sign-in" } else { "the kept credential (form ${s.credential.form})" }}")
+        line.send(LOGIN, login_message(s.credential, s.device))?
+        let until = std.sys.Clock.now() + 10 * SECOND
+        let came: Option<Packet> = .None
+        while came is .None {
+            let now = std.sys.Clock.now()
+            if now >= until { fail Error.Network { doing: "signing in", why: "the access point did not answer" } }
+            // The tokens go their way meanwhile.
+            tokens_ahead(mut s)
+            came = line.next(std.num.min(until - now, if s.hurry { 10_000_000 } else { until - now }))?
+        }
+        let .Some(p) = came else { fail Error.Network { doing: "signing in", why: "the access point did not answer" } }
+        let c = read_sign_in(p)?
+        put_line(mut s, move line)
+        c
+    } catch { e => {
+        line.close()
+        fail e
+    } }
+}
+
+// ---- the line's life
+
+/// Takes in one packet, waiting at most `wait_ns` for it, and keeps the line alive.
+/// Returns whether one came. An error means the line is gone, and is closed.
+priv fn listen(mut s: Session, wait_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } fails { Error } {
+    let .Some(line) = std.mem.replace(mut s.line, .None) else { fail .Network { doing: "listening to Spotify", why: "there is no line" } }
+    let got: Option<Packet> = try {
+        let now = std.sys.Clock.now()
+        if now >= s.due {
+            match s.alive {
+                .OwePong => {
+                    line.send(PONG, [0u8, 0, 0, 0])?
+                    s.alive = .AwaitAck
+                    s.due = now + 20 * SECOND
+                },
+                _ => fail .Network { doing: "listening to Spotify", why: "it has been silent for too long" },
+            }
+        }
+        line.next(std.num.min(wait_ns, s.due - now))?
+    } catch { e => {
+        line.close()
+        Journal.note("the line is gone: ${e.message()}")
+        fail e
+    } }
+    put_line(mut s, move line)
+    let .Some(p) = got else { return false }
+    take_in(mut s, p)
+    true
+}
+
+priv fn take_in(mut s: Session, p: Packet) needs { std.sys.Clock, Journal } {
+    let d = p.data.view_of()
+    match p.command {
+        PING => {
+            s.alive = .OwePong
+            s.due = std.sys.Clock.now() + 60 * SECOND
+        },
+        PONG_ACK => {
+            s.alive = .AwaitPing
+            s.due = std.sys.Clock.now() + 80 * SECOND
+        },
+        COUNTRY => { s.account.country = words(d) },
+        PRODUCT_INFO => {
+            let xml = words(d)
+            s.account.plan = xml_value(xml, "type")
+            let c = xml_value(xml, "catalogue")
+            if !c.is_empty() { s.account.catalogue = c }
+            s.account.hides_explicit = xml_value(xml, "filter-explicit-content") == "1"
+            s.told_plan = true
+        },
+        KEY | KEY_ERROR => {
+            if d.len() < 4 || std.bytes.load_u32_be(d, 0) != s.key_seq { return }
+            if p.command == KEY && d.len() == 20 {
+                let k: [u8; 16] = [0; 16]
+                for i in 0u64..16 { k[i] = d[4 + i] }
+                s.key_answer = .Some(.Some(k))
+                s.key_given = true
+            } else {
+                if d.len() >= 6 { s.key_code = (d[4], d[5]) }
+                step(s, "Spotify refused the key (${s.key_code.0} ${s.key_code.1})")
+                s.key_answer = .Some(.None)
+            }
+        },
+        MERCURY => take_mail(mut s, d),
+        _ => {},
+    }
+}
+
+/// The text of the first `<name>..</name>`.
+priv fn xml_value(xml: str, name: str) -> str {
+    let open = "<$name>"
+    let from = xml.find(open) ?? xml.len()
+    if from == xml.len() { return "" }
+    let start = from + open.len()
+    let to = xml.find_from("</$name>", start) ?? start
+    xml[start..to].clone()
+}
+
+/// Call this now and then, once a second is plenty: it answers Spotify's pings, and makes a lost line again,
+/// which may take some seconds. True while the line is up.
+pub fn Session.tick(mut s: Session) -> bool needs { World } fails { Error } {
+    if s.line is .Some(_) {
+        try {
+            while listen(mut s, 0)? {}
+            premium_only(s)?
+            look_for_servers(mut s)
+            return true
+        } catch { e => {
+            if e is .NeedsPremium { fail e }
+            Journal.note("connecting again after: ${e.message()}")
+            s.retry_at = 0
+        } }
+    }
+    if std.sys.Clock.now() < s.retry_at { return false }
+    try {
+        session_connect(mut s)?
+        true
+    } catch { e => {
+        s.failures += 1
+        // 5 and 15 seconds, then 1, 2 and 5 minutes.
+        let pause: [u64; 5] = [5, 15, 60, 120, 300]
+        s.retry_at = std.sys.Clock.now() + pause[std.num.min(s.failures - 1, 4)] * SECOND
+        if !e.is_passing() { fail e }
+        false
+    } }
+}
+
+/// Makes sure of a line for a request that needs one.
+priv fn need_line(mut s: Session) needs { World } fails { Error } {
+    if s.line is .Some(_) {
+        try {
+            while listen(mut s, 0)? {}
+            return
+        } catch { e => Journal.note("connecting again after: ${e.message()}") }
+    }
+    session_connect(mut s)?
+}
+
+// ---- song keys
+
+/// Whether a song's key was ever given in this session. When it was not, and keys are refused, the account itself seems to
+/// be refused: Spotify closes this way account by account.
+pub fn Session.gave_keys(s: Session) -> bool { s.key_given }
+
+/// The key that opens `file` of `song`. One request at a time, 0.2 seconds apart. After a refusal it asks again: where keys
+/// were given before after 3, 5 and 10 seconds, as Spotifast found to work; where none ever was after 1 and 3. Then it gives
+/// up with `KeyRefused`, and from then on asks once for each song until one is given.
+pub fn Session.key(mut s: Session, song: Id, file: [u8; 20]) -> [u8; 16] needs { World } fails { Error } {
+    let asks: u64 = 0
+    let losses: u64 = 0
+    while true {
+        // It may have been asked for already.
+        let ahead = s.asked is .Some(w) && w.song == song && w.file == file && s.line is .Some(_)
+        s.asked = .None
+        let now = std.sys.Clock.now()
+        let from = std.num.max(s.key_wait_until, s.key_sent + 200_000_000)
+        let refused = s.key_refusals > 3
+        if refused { from = std.num.min(from, std.num.max(now, s.key_sent + SECOND)) }
+        if from > now && !ahead {
+            if from - now > SECOND { Journal.note("waiting ${(from - now) / SECOND} s before asking for a key again") }
+            rest(mut s, from)
+        }
+        let lost: Option<Error> = try {
+            if !ahead {
+                need_line(mut s)?
+                send_for_key(mut s, song, file)?
+            }
+            let until = s.key_sent + 3 * SECOND
+            while s.key_answer is .None {
+                let t = std.sys.Clock.now()
+                // It may lie here already, however late it is.
+                if !listen(mut s, if t < until { until - t } else { 0 })? && t >= until { fail Error.Network { doing: "asking for a song's key", why: "no answer came" } }
+            }
+            .None
+        } catch { e => .Some(e) }
+        if lost is .Some(e) {
+            losses += 1
+            if losses > 2 || !e.is_passing() { fail e }
+            // An unanswered question may mean a dead line, so start afresh.
+            step(s, "no answer about the key")
+            Journal.note("asking for the key again: ${e.message()}")
+            hang_up(mut s)
+            continue
+        }
+        if s.key_answer is .Some(a) {
+            if a is .Some(k) {
+                s.key_refusals = 0
+                s.key_wait_until = 0
+                s.key_given = true
+                step(s, "the song's key")
+                return k
+            }
+        }
+        if refused { fail .KeyRefused }
+        s.key_refusals += 1
+        let pause: [u64; 3] = if s.key_given { [3, 5, 10] } else { [1, 3, 3] }
+        s.key_wait_until = std.sys.Clock.now() + pause[std.num.min(s.key_refusals - 1, 2)] * SECOND
+        asks += 1
+        if asks > (if s.key_given { 3u64 } else { 2 }) {
+            s.key_refusals = 4
+            fail .KeyRefused
+        }
+    }
+    fail .KeyRefused
+}
+
+/// How a question of `try_key` stands. `Refused` is Spotify's plain no; anything else it may say, or silence, is not.
+@derive(Copy, Eq, Show) pub enum KeyTry { Open, Given, Refused, Unclear }
+
+/// Asks for the key of a song and for nothing else of it, and does not wait: `key_told` has the answer after a `tick`.
+pub fn Session.try_key(mut s: Session, uri: Uri) needs { World } fails { Error } {
+    if s.key_given { return }
+    let o = facts_of(s, uri, .High) ?? find_song(mut s, uri, .High)?
+    need_line(mut s)?
+    send_for_key(mut s, uri.id, o.file.id)?
+    s.asked = .Some(Wanted { song: uri.id, file: o.file.id })
+}
+pub fn Session.key_told(s: Session) -> KeyTry {
+    if s.key_given { return .Given }
+    if s.key_answer is .Some(.None) { if s.key_code == (0, 1) { .Refused } else { .Unclear } } else { .Open }
+}
+/// From now on a song's key is asked for once, as after refusals of `key`.
+pub fn Session.expect_refusals(mut s: Session) { s.key_refusals = 4 }
+
+priv fn send_for_key(mut s: Session, song: Id, file: [u8; 20]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } fails { Error } {
+    s.key_seq = s.key_seq.wrapping_add(1)
+    s.key_answer = .None
+    step(s, "asked for the key")
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_bytes(file)
+    data.push_bytes(song.bytes())
+    data.push_u32_be(s.key_seq)
+    data.push_u16_be(0)
+    s.key_sent = std.sys.Clock.now()
+    send(mut s, REQUEST_KEY, data)?
+}
+
+/// Asks for a key and does not wait: `Session.key` for the same song takes the answer. Nothing happens when it is not the
+/// moment for it.
+priv fn key_ahead(mut s: Session, song: Id, file: [u8; 20]) needs { World } {
+    if s.line is .None || std.sys.Clock.now() < std.num.max(s.key_wait_until, s.key_sent + 200_000_000) { return }
+    try {
+        send_for_key(mut s, song, file)?
+        s.asked = .Some(Wanted { song, file })
+    } catch { e => Journal.note("asking for a key ahead: ${e.message()}") }
+}
+
+/// Lets the time pass until `until` while the line stays served.
+priv fn rest(mut s: Session, until: u64) needs { World } {
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let step = std.num.min(until - now, SECOND)
+        if s.line is .Some(_) {
+            let _ = listen(mut s, step) ?? false
+        } else {
+            std.sys.Clock.sleep(std.time.nanos(step))
+        }
+    }
+}
+
+priv fn send(mut s: Session, command: u8, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(line) = std.mem.replace(mut s.line, .None) else { fail .Network { doing: "asking Spotify", why: "there is no line" } }
+    try {
+        line.send(command, data)?
+        put_line(mut s, move line)
+    } catch { e => {
+        line.close()
+        fail e
+    } }
+}
+
+// ---- Mercury, the requests that travel on the line itself
+
+/// Asks for `uri` ("hm://..") and returns the parts of the answer.
+pub fn Session.mercury(mut s: Session, uri: str) -> Vec<Vec<u8>> needs { World } fails { Error } {
+    let doing = "asking for $uri"
+    need_line(mut s)?
+    s.mail_seq += 1
+    let header = mercury_header(uri, "GET")
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.push_u16_be(8)
+    d.push_u64_be(s.mail_seq)
+    d.push_byte(1)
+    d.push_u16_be(1)
+    d.push_u16_be(header.len().to_u16())
+    d.push_bytes(header)
+    s.mail = .Some(Mail { seq: s.mail_seq, parts: [], partial: false, done: false })
+    send(mut s, MERCURY, d)?
+    let until = std.sys.Clock.now() + 10 * SECOND
+    while !mail_is_done(s) {
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Network { doing, why: "no answer came" } }
+        listen(mut s, until - now)?
+    }
+    let mail = std.mem.replace(mut s.mail, .None)
+    let .Some(m) = mail else { fail .Garbled { doing, why: "an empty answer" } }
+    if m.parts.is_empty() { fail .Garbled { doing, why: "an empty answer" } }
+    let status = read_mercury_status(m.parts[0])?
+    if status == 404 { fail .NotFound { what: uri.clone() } }
+    if status >= 300 { fail .Http { doing, status: status.to_u32() } }
+    m.parts.slice(1, m.parts.len())
+}
+
+priv fn mail_is_done(s: Session) -> bool {
+    if s.mail is .Some(m) { m.done } else { true }
+}
+
+priv fn take_mail(mut s: Session, d: [u8]) {
+    let r = std.bytes.Reader.new(d)
+    let n = r.u16_be() ?? 0
+    let seq = owned(r.take(n.to_u64()) ?? [])
+    let flags = r.u8() ?? 1
+    let count = r.u16_be() ?? 0
+    let old = std.mem.replace(mut s.mail, .None)
+    let .Some(m) = old else { return }
+    if seq.len() == 8 && std.bytes.load_u64_be(seq, 0) == m.seq {
+        for i in 0u16..count {
+            let size = r.u16_be() ?? 0
+            let part = owned(r.take(size.to_u64()) ?? [])
+            if m.partial && !m.parts.is_empty() {
+                let last = m.parts.len() - 1
+                m.parts[last].push_bytes(part)
+            } else {
+                m.parts.push(owned(part))
+            }
+            // The last part of a packet marked 2 goes on in the next.
+            m.partial = flags == 2 && i + 1 == count
+        }
+        m.done = flags == 1
+    }
+    s.mail = .Some(move m)
+}

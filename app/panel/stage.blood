@@ -1,0 +1,179 @@
+/// The visualizer of a page: the engine sends what sounds, the ear is here, and the page's graphics draw what it packs. What is
+/// chosen and how the sliders stand is in the state, as in the app; there the same is done by `screen.blood`.
+namespace bloodify.panel
+
+/// So long after the music the picture stands still.
+priv const REST_NS: u64 = 4_000_000_000
+
+struct Stage {
+    /// Whether the visualizer shows and the engine was told so.
+    on: bool = false
+    owns: Vec<(str, str)> = []
+    ear: Vec<visuals.Ear> = []
+    visual: Vec<visuals.Visual> = []
+    /// The visual that is read, and how often another one was.
+    id: str = ""
+    rev: u32 = 0
+    set: Vec<shader.Setting> = []
+    /// Sound that isn't heard yet, from the frame `at` of `turn` on.
+    sound: Vec<f32> = []
+    at: u64 = 0
+    turn: u64 = 0
+    /// The frame that sounded at the time 0 of the page's clock, as far as it is known: a message that took longer than
+    /// another says a later one.
+    zero: f64 = 0.0
+    runs: bool = false
+    quiet_since: u64 = 0
+    packed: Vec<f32> = []
+}
+
+fn Stage.take(mut g: Stage, t: u64, turn: u64, from: u64, heard: u64, on: bool, samples: Vec<u8>) {
+    let zero = heard.to_f64() - t.to_f64() * 44_100.0 / 1e9
+    if turn != g.turn || on != g.runs || (zero - g.zero).abs() > 6000.0 {
+        if turn != g.turn { g.sound = [] }
+        g.turn = turn
+        g.zero = zero
+    } else if zero > g.zero { g.zero = zero } else { g.zero += (zero - g.zero) * 0.002 }
+    g.runs = on
+    if g.sound.is_empty() || g.at + g.sound.len() / 2 != from {
+        g.sound = []
+        g.at = from
+    }
+    let i: u64 = 0
+    while i + 1 < samples.len() {
+        g.sound.push((samples[i].to_f32() + samples[i + 1].to_f32() * 256.0 - 32768.0) / 32767.0)
+        i += 2
+    }
+    // No more than a second waits.
+    if g.sound.len() > 88_200 {
+        let over = (g.sound.len() - 88_200) / 2 * 2
+        g.sound.drop_front(over)
+        g.at += over / 2
+    }
+}
+
+/// Lets the ear hear what sounds by now.
+fn Stage.listen(mut g: Stage, t: u64) {
+    if g.ear.is_empty() || !g.runs { return }
+    let now = g.zero + t.to_f64() * 44_100.0 / 1e9
+    if now <= g.at.to_f64() { return }
+    let n = std.num.min((now - g.at.to_f64()).to_u64() * 2, g.sound.len())
+    if n == 0 { return }
+    g.ear[0].hear(g.sound.view_of()[0..n])
+    g.sound.drop_front(n)
+    g.at += n / 2
+}
+
+/// The list of visuals: those that come along, and the person's own.
+fn Panel.stage_looks(mut p: Panel) {
+    let all = [bloodify.info(l.id, l.source, false) for l in visuals.looks()]
+    for o in p.stage.owns { all.push(bloodify.info(o.0, o.1, true)) }
+    let asks = std.mem.replace(mut p.s.asks, [])
+    p.s.news(.Looks(all), mut ui.Cmds.new<bloodify.Msg>())
+    p.s.asks = asks
+    p.stirs = p.s.stirs
+}
+
+/// What the state wants of the visualizer now.
+fn Panel.stage_follow(mut p: Panel) {
+    let on = p.s.stage && p.linked && p.seen
+    if on != p.stage.on {
+        let owns = p.stage.owns.clone()
+        let rev = p.stage.rev
+        p.stage = Stage { on, owns, rev: rev + 1 }
+        say(mut p.out, .Listen(on))
+        p.look.visual = if on { ui.ImageId.external(ui.ExternalSlot { raw: 1 }) } else { ui.ImageId.none() }
+        p.scene.invalidate()
+        if on {
+            p.stage.ear.push(visuals.Ear.new())
+            if p.s.looks.all.is_empty() { p.stage_looks() }
+        }
+    }
+    if !on || p.s.looks.at >= p.s.looks.all.len() { return }
+    let id = p.s.looks.all[p.s.looks.at].id.clone()
+    if id != p.stage.id {
+        p.stage.id = id.clone()
+        let source = visuals.built_in(id) ?? ""
+        for o in p.stage.owns { if o.0 == id { source = o.1.clone() } }
+        try {
+            // One with a fault in it leaves the last good one standing.
+            p.stage.visual = [visuals.Visual.read(source)?]
+            p.stage.rev += 1
+            p.s.looks.trouble = ""
+        } catch { e => p.s.looks.trouble = if e.line > 0 { "Line ${e.line}: ${e.what}" } else { e.what.clone() } }
+        p.scene.invalidate()
+    }
+    if !p.stage.visual.is_empty() { p.stage.set = bloodify.dressed(p.stage.visual[0], p.s.look_settings(), p.cover_tokens()) }
+}
+
+fn Panel.cover_tokens(p: Panel) -> Vec<shader.Setting> { if p.s.play.song is .Some(n) { p.look.covers.tokens(p.s.lib.songs.get(n).cover) } else { [] } }
+
+/// 0 while no visualizer shows, else a number that is another for every visual: its shader is what `bp_visual` has.
+@export("bp_stage")
+pub fn stage(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    let out: u32 = if p.stage.on && !p.stage.visual.is_empty() { p.stage.rev } else { 0 }
+    std.hot.box_put(raw, move p)
+    out
+}
+
+/// The length of the shader; its first byte says what it is: 1 it wants the last picture blurred, 2 it is made of thin lines, 4 it is the person's own.
+@export("bp_visual")
+pub fn visual(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    p.taken = []
+    if !p.stage.visual.is_empty() {
+        let v = p.stage.visual[0]
+        p.taken.push((if v.blurs() { 1u8 } else { 0 }) + (if v.crisp() { 2u8 } else { 0 }) + (if p.stage.id.starts_with("own:") { 4u8 } else { 0 }))
+        p.taken.push_str(v.wgsl())
+    }
+    let n = p.taken.len().to_u32()
+    std.hot.box_put(raw, move p)
+    n
+}
+/// The shader that shows the finished picture.
+@export("bp_show")
+pub fn show(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    p.taken = []
+    p.taken.push_str(visuals.SHOW_WGSL)
+    let n = p.taken.len().to_u32()
+    std.hot.box_put(raw, move p)
+    n
+}
+
+/// Everything one picture needs: the frame (32 bytes), the parameters, what the ear packs. Answers how many bytes of parameters
+/// there are; 0 while the picture may stand still. `every`: how many sixtieths of a second there are between two pictures.
+@export("bp_frame")
+pub fn frame(raw: u64, t_ns: u64, width: u32, height: u32, time: f32, count: u32, mut frame_: [u8], mut params: [u8], mut heard: [f32], every: u32) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    let out: u32 = 0
+    p.stage.listen(t_ns)
+    if p.s.play.on { p.stage.quiet_since = 0 } else if p.stage.quiet_since == 0 { p.stage.quiet_since = t_ns }
+    let rests = p.stage.quiet_since != 0 && t_ns - p.stage.quiet_since > REST_NS && count > 0
+    if p.stage.on && !rests && !p.stage.visual.is_empty() && !p.stage.ear.is_empty() {
+        let ear = p.stage.ear[0]
+        let now = ear.signals()
+        now.pace = every.to_f32()
+        let f = visuals.pack_frame(width.to_u64(), height.to_u64(), time, count.to_u64(), ear.past_part())
+        for i in 0..std.num.min(frame_.len(), f.len()) { frame_[i] = f[i] }
+        let tokens = p.cover_tokens()
+        let packed: Vec<u8> = (try p.stage.visual[0].pack(p.stage.set, tokens, now)).ok() ?? []
+        for i in 0..std.num.min(params.len(), packed.len()) { params[i] = packed[i] }
+        out = packed.len().to_u32()
+        pack_ear(mut p.stage)
+        for i in 0..std.num.min(heard.len(), p.stage.packed.len()) { heard[i] = p.stage.packed[i] }
+    }
+    std.hot.box_put(raw, move p)
+    out
+}
+priv fn pack_ear(mut g: Stage) { g.ear[0].pack(mut g.packed) }
+
+/// The page's graphics can't draw the visual; "" when they can.
+@export("bp_trouble")
+pub fn trouble(raw: u64, why: [u8]) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    p.s.looks.trouble = std.text.from_utf8_lossy(why)
+    p.scene.invalidate()
+    std.hot.box_put(raw, move p)
+}

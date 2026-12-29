@@ -1,0 +1,83 @@
+namespace librespot
+
+/// What can go wrong. No message ever holds a token, a key or a credential.
+@derive(Eq, Show)
+pub enum Error {
+    /// Nobody is signed in on this Mac.
+    SignedOut
+    /// Spotify turned the sign-in down; `why` is its own reason.
+    Refused { why: str }
+    /// The account is not Premium.
+    NeedsPremium
+    /// Not a Spotify link or address we know.
+    BadLink { text: str }
+    /// Spotify knows no such thing.
+    NotFound { what: str }
+    /// The song exists, but not for this account, here or now.
+    NotAvailable { what: str, why: str }
+    /// Spotify would not give the key that opens the song.
+    KeyRefused
+    /// Spotify wants no more questions for so long.
+    Busy { seconds: u64 }
+    /// Someone changed the thing meanwhile, so that what was asked makes no sense any more.
+    Changed { what: str }
+    /// A change may or may not have gone through, and a look at it failed too.
+    Unsure { doing: str }
+    /// This way needs the person's own Spotify app, and none is set up.
+    NoApp
+    /// The network, or Spotify's servers, did not answer.
+    Network { doing: str, why: str }
+    /// Spotify answered with an HTTP error.
+    Http { doing: str, status: u32 }
+    /// An answer that makes no sense to us.
+    Garbled { doing: str, why: str }
+    /// The Keychain said no.
+    Keychain { doing: str, status: i32 }
+    /// The Mac could not do something of its own.
+    System { doing: str, why: str }
+}
+
+/// The error in a sentence for the person.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .SignedOut => "You are not signed in. Run `spot login`.",
+        .Refused { why } => "That was refused: $why.",
+        .NeedsPremium => "This needs Spotify Premium, and this account does not have it.",
+        .BadLink { text } => "\"$text\" is not a Spotify link or address of the right kind.",
+        .NotFound { what } => "Spotify does not have $what.",
+        .NotAvailable { what, why } => "$what can not be played: $why.",
+        .KeyRefused => "Spotify refused the key for this song, several times. That usually passes; try again in some minutes.",
+        .Busy { seconds } => "Spotify asks us to wait $seconds s before the next question of this kind.",
+        .Changed { what } => "$what was changed somewhere else meanwhile. Look at it and try again.",
+        .Unsure { doing } => "The network broke while $doing. It may or may not have gone through: look before you try again.",
+        .NoApp => "This needs your own Spotify app. Run `spot app CLIENT_ID`.",
+        .Network { doing, why } => "No answer while $doing: $why.",
+        .Http { doing, status } => match status {
+            401 => "Spotify did not accept our sign-in while $doing (HTTP 401). Try again, then `spot login`.",
+            403 => "Spotify said no while $doing (HTTP 403).",
+            429 => "Spotify asks us to slow down ($doing, HTTP 429). Try again in a minute.",
+            _ => "Spotify answered with an error while $doing (HTTP $status).",
+        },
+        .Garbled { doing, why } => "Spotify's answer while $doing made no sense: $why.",
+        .Keychain { doing, status } => "The Keychain failed while $doing (status $status).",
+        .System { doing, why } => "This Mac failed while $doing: $why.",
+    }
+}
+
+/// Whether another way to the same thing may do better: not when Spotify's answer is final.
+pub fn Error.is_way_bound(e: Error) -> bool {
+    match e {
+        .Busy { .. } | .NoApp | .Network { .. } | .Garbled { .. } => true,
+        .Http { status, .. } => status != 404 && status != 409,
+        _ => false,
+    }
+}
+
+/// Whether trying once more, perhaps elsewhere, may help.
+pub fn Error.is_passing(e: Error) -> bool {
+    match e {
+        .Network { .. } => true,
+        .Http { status, .. } => status >= 500 || status == 408 || status == 429,
+        _ => false,
+    }
+}

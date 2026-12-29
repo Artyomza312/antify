@@ -1,0 +1,36 @@
+.DS_Store
+.blood/
+/out/
+/refs/
+/PLAN.md
+*.wasm
+*.app
+*.zip
+*.dmg
+# never: keys, certificates, a home folder of the app
+*.pem
+*.p12
+*.cer
+*.keychain-db
+vault
+state.json
+library.json
+# antify local test downloads & session markers
+agent-workspace/.antify-session/
+agent-workspace/library/.tmp/
+agent-workspace/library/**/*.mp3
+agent-workspace/library/**/*.m4a
+agent-workspace/library/**/*.flac
+agent-workspace/library/**/*.ogg
+agent-workspace/library/**/*.opus
+agent-workspace/library/**/*.wav
+agent-workspace/library/**/*.lrc
+agent-workspace/library/*.mp3
+agent-workspace/library/*.m4a
+agent-workspace/library/*.flac
+agent-workspace/library/*.ogg
+agent-workspace/library/*.opus
+agent-workspace/library/*.wav
+agent-workspace/library/*.lrc
+agent-workspace/library/**/*.m3u
+agent-workspace/taste/playlists/*.txt

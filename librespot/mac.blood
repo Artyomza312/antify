@@ -1,0 +1,268 @@
+/// macOS behind three small services, so that tests can stand in for it: the web, a safe place for one secret,
+/// and a journal for `--verbose`.
+namespace librespot
+
+/// The calls in `mac/mac.m`.
+pub shareable extern service MacCalls {
+    priv fn http_start(method: [u8], url: [u8], headers: [u8], body: [u8], timeout_ms: u32, gentle: i32) -> u64 = "bm_http_start"
+    priv fn http_under_way() -> i64 = "bm_http_under_way"
+    priv fn http_state(h: u64) -> i32 = "bm_http_state"
+    priv fn http_status(h: u64) -> i32 = "bm_http_status"
+    priv fn http_header(h: u64, name: [u8], mut out: [u8]) -> u64 = "bm_http_header"
+    priv fn http_why(h: u64, mut out: [u8]) -> u64 = "bm_http_why"
+    priv fn http_take(h: u64, mut out: [u8]) -> u64 = "bm_http_take"
+    priv fn http_wait(h: u64, ms: u32) = "bm_http_wait"
+    priv fn http_drop(h: u64) = "bm_http_drop"
+    priv fn ws_start(url: [u8]) -> u64 = "bm_ws_start"
+    priv fn ws_size(h: u64) -> i64 = "bm_ws_size"
+    priv fn ws_take(h: u64, mut out: [u8]) -> u64 = "bm_ws_take"
+    priv fn ws_send(h: u64, message: [u8]) = "bm_ws_send"
+    priv fn ws_ping(h: u64, send: i32) -> i64 = "bm_ws_ping"
+    priv fn ws_drop(h: u64) = "bm_ws_drop"
+    priv fn key_set(service: [u8], account: [u8], data: [u8], quiet: i32) -> i32 = "bm_key_set"
+    priv fn key_get(service: [u8], account: [u8], mut out: [u8], mut n: u64, quiet: i32) -> i32 = "bm_key_get"
+    priv fn key_delete(service: [u8], account: [u8], quiet: i32) -> i32 = "bm_key_delete"
+    priv fn disk_open(folder: [u8], name: [u8], most: u64, afresh: i32) -> u64 = "bm_disk_open"
+    priv fn disk_length(h: u64) -> u64 = "bm_disk_length"
+    priv fn disk_get(h: u64, at: u64, mut out: [u8]) -> i32 = "bm_disk_get"
+    priv fn disk_put(h: u64, at: u64, data: [u8], mark_at: u64, mark: [u8]) -> i32 = "bm_disk_put"
+    priv fn disk_state(h: u64) -> i32 = "bm_disk_state"
+    priv fn disk_close(h: u64) = "bm_disk_close"
+    priv fn disk_note(folder: [u8], name: [u8], mut out: [u8]) -> u64 = "bm_disk_note"
+    priv fn disk_note_put(folder: [u8], name: [u8], data: [u8]) = "bm_disk_note_put"
+    priv fn disk_size(folder: [u8]) -> u64 = "bm_disk_size"
+    priv fn disk_clear(folder: [u8]) = "bm_disk_clear"
+    priv fn os_version(mut out: [u8]) -> u64 = "bm_os_version"
+}
+
+/// One HTTP request. `timeout_ms` is how long it may be silent.
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub timeout_ms: u32 = 15_000
+    /// It can wait: others go first.
+    pub gentle: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Going { Running, Done, Failed }
+
+/// HTTPS. A started request runs by itself; its handle must be dropped in the end.
+pub shareable service Web {
+    /// The handle, or 0 when the address can not be read.
+    fn start(r: Request) -> u64;
+    /// Whether no request at all is under way.
+    fn quiet() -> bool;
+    fn going(h: u64) -> Going;
+    /// The status, 0 before the answer began.
+    fn status(h: u64) -> u32;
+    /// A header of the answer, "" when it has none of that name.
+    fn header(h: u64, name: str) -> str;
+    /// Puts what came onto the end of `out`, at most `most` bytes.
+    fn take(h: u64, mut out: Vec<u8>, most: u64) -> u64;
+    /// Waits for something to take or the end, at most `ms`.
+    fn wait(h: u64, ms: u32);
+    /// Why it failed.
+    fn why(h: u64) -> str;
+    /// Ends it if it still runs, and forgets it.
+    fn drop(h: u64);
+    /// Opens a WebSocket, a line on which whole messages go both ways; 0 when the address can not be read.
+    fn talk(url: str) -> u64;
+    fn say(h: u64, message: str);
+    /// The next message if one waits. Fails when the line is gone and nothing waits any more.
+    fn hear(h: u64) -> Option<Vec<u8>> fails { Error };
+    /// How many milliseconds ago the other side last gave a sign of life; with `ask`, asks for a new one.
+    fn silence(h: u64, ask: bool) -> u64;
+    fn hang_up(h: u64);
+    /// The version of macOS, "15.2".
+    fn os_version() -> str;
+}
+
+pub layer Web.Mac: Web needs { MacCalls } {
+    fn start(r: Request) -> u64 {
+        let headers: str = ""
+        for h in r.headers {
+            let (name, value) = h
+            headers.push("$name: $value\n")
+        }
+        MacCalls.http_start(r.method, r.url, headers, r.body, r.timeout_ms, if r.gentle { 1 } else { 0 })
+    }
+    fn quiet() -> bool { MacCalls.http_under_way() == 0 }
+    fn going(h: u64) -> Going {
+        match MacCalls.http_state(h) { 0 => .Running, 1 => .Done, _ => .Failed }
+    }
+    fn status(h: u64) -> u32 { MacCalls.http_status(h).to_u32() }
+    fn header(h: u64, name: str) -> str {
+        let b: [u8; 512] = [0; 512]
+        let n = MacCalls.http_header(h, name, mut b)
+        std.text.from_utf8_lossy(b[0..n])
+    }
+    fn take(h: u64, mut out: Vec<u8>, most: u64) -> u64 {
+        let b: [u8; 16384] = [0; 16384]
+        let all: u64 = 0
+        while all < most {
+            let room = std.num.min(most - all, 16384)
+            let n = MacCalls.http_take(h, mut b[0..room])
+            if n == 0 { break }
+            out.push_bytes(b[0..n])
+            all += n
+        }
+        all
+    }
+    fn wait(h: u64, ms: u32) { MacCalls.http_wait(h, ms) }
+    fn why(h: u64) -> str {
+        let b: [u8; 512] = [0; 512]
+        let n = MacCalls.http_why(h, mut b)
+        std.text.from_utf8_lossy(b[0..n])
+    }
+    fn drop(h: u64) { MacCalls.http_drop(h) }
+    fn talk(url: str) -> u64 { MacCalls.ws_start(url) }
+    fn say(h: u64, message: str) { MacCalls.ws_send(h, message) }
+    fn hear(h: u64) -> Option<Vec<u8>> fails { Error } {
+        let n = MacCalls.ws_size(h)
+        if n == -2 { fail .Network { doing: "listening for changes", why: "the line is gone" } }
+        if n < 0 { return .None }
+        let b: Vec<u8> = Vec.filled(n.to_u64(), 0)
+        let got = MacCalls.ws_take(h, mut b)
+        b.truncate(got)
+        .Some(b)
+    }
+    fn silence(h: u64, ask: bool) -> u64 { std.num.max(MacCalls.ws_ping(h, if ask { 1 } else { 0 }), 0).to_u64() }
+    fn hang_up(h: u64) { MacCalls.ws_drop(h) }
+    fn os_version() -> str {
+        let b: [u8; 64] = [0; 64]
+        let n = MacCalls.os_version(mut b)
+        std.text.from_utf8_lossy(b[0..n])
+    }
+}
+
+/// For tests: every host is a server on this Mac, which finds the host's name as the first part of the path.
+pub layer Web.Local(port: u64): Web needs { Web } {
+    fn start(r: Request) -> u64 {
+        let rest = r.url.replace("https://", "")
+        let slash = rest.find("/") ?? rest.len()
+        let host = rest[0..slash].clone()
+        let colon = host.find(":") ?? host.len()
+        let url = "http://127.0.0.1:$port/${host[0..colon]}${rest[slash..]}"
+        Web.start(Request { method: r.method.clone(), url, headers: r.headers.clone(), body: r.body.clone(), timeout_ms: r.timeout_ms, gentle: r.gentle })
+    }
+    fn talk(url: str) -> u64 {
+        let rest = url.replace("wss://", "")
+        let slash = rest.find("/") ?? rest.len()
+        let host = rest[0..slash].clone()
+        let colon = host.find(":") ?? host.len()
+        Web.talk("ws://127.0.0.1:$port/${host[0..colon]}${rest[slash..]}")
+    }
+    ..
+}
+
+/// A folder of songs that may be lost at any time. Writing is done elsewhere and in its own time; nothing here fails, it
+/// just holds nothing then.
+pub shareable service Disk {
+    /// A handle to the file, which is made if need be; 0 when there is no such place. With `afresh` an old one is replaced.
+    fn open(name: str, afresh: bool) -> u64;
+    /// Its length in bytes.
+    fn length(h: u64) -> u64;
+    /// Fills `out` from byte `at` on; false when not all of it is there.
+    fn get(h: u64, at: u64, mut out: [u8]) -> bool;
+    /// Has `data` written, and after that `mark`. False when nothing more is taken just now.
+    fn put(h: u64, at: u64, data: [u8], mark_at: u64, mark: [u8]) -> bool;
+    fn state(h: u64) -> DiskState;
+    fn close(h: u64);
+    /// A small file as a whole, [] when it is not there.
+    fn note(name: str) -> Vec<u8>;
+    fn put_note(name: str, data: [u8]);
+    /// How many bytes all songs take up, and their removal. A song that is open plays on.
+    fn size() -> u64;
+    fn clear();
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiskState {
+    Ready
+    /// Something is on its way to the disk.
+    Busy
+    /// It is full or can not be written.
+    Shut
+}
+
+/// `folder` is made if need be; only files of songs in it are touched. More than `most` bytes are never kept: the songs
+/// used longest ago go first.
+pub layer Disk.Mac(move folder: str, most: u64): Disk needs { MacCalls } {
+    fn open(name: str, afresh: bool) -> u64 { MacCalls.disk_open(folder, name, most, if afresh { 1 } else { 0 }) }
+    fn length(h: u64) -> u64 { MacCalls.disk_length(h) }
+    fn get(h: u64, at: u64, mut out: [u8]) -> bool { MacCalls.disk_get(h, at, mut out) == 1 }
+    fn put(h: u64, at: u64, data: [u8], mark_at: u64, mark: [u8]) -> bool { MacCalls.disk_put(h, at, data, mark_at, mark) == 1 }
+    fn state(h: u64) -> DiskState { match MacCalls.disk_state(h) { 0 => .Ready, 1 => .Busy, _ => .Shut } }
+    fn close(h: u64) { MacCalls.disk_close(h) }
+    fn note(name: str) -> Vec<u8> {
+        let b: Vec<u8> = Vec.filled(65_536, 0)
+        let n = MacCalls.disk_note(folder, name, mut b)
+        b.truncate(n)
+        b
+    }
+    fn put_note(name: str, data: [u8]) { MacCalls.disk_note_put(folder, name, data) }
+    fn size() -> u64 { MacCalls.disk_size(folder) }
+    fn clear() { MacCalls.disk_clear(folder) }
+}
+
+/// Keeps nothing.
+pub layer Disk.None: Disk {
+    fn open(_name: str, _afresh: bool) -> u64 { 0 }
+    fn length(_h: u64) -> u64 { 0 }
+    fn get(_h: u64, _at: u64, mut _out: [u8]) -> bool { false }
+    fn put(_h: u64, _at: u64, _data: [u8], _mark_at: u64, _mark: [u8]) -> bool { false }
+    fn state(_h: u64) -> DiskState { .Shut }
+    fn close(_h: u64) {}
+    fn note(_name: str) -> Vec<u8> { [] }
+    fn put_note(_name: str, _data: [u8]) {}
+    fn size() -> u64 { 0 }
+    fn clear() {}
+}
+
+/// A safe place for the one secret we keep.
+pub shareable service Vault {
+    fn load() -> Option<Vec<u8>> fails { Error };
+    fn save(secret: [u8]) fails { Error };
+    fn erase() fails { Error };
+}
+
+/// An entry of the Keychain called `name`. With `quiet`, macOS fails instead of asking the person.
+pub layer Vault.Mac(move name: str, quiet: bool): Vault needs { MacCalls } {
+    fn load() -> Option<Vec<u8>> fails { Error } {
+        let b: Vec<u8> = Vec.filled(16384, 0)
+        let n: u64 = 0
+        let r = MacCalls.key_get(name, "spotify", mut b, mut n, if quiet { 1 } else { 0 })
+        if r == KEY_NOT_FOUND { return .None }
+        if r != 0 { fail .Keychain { doing: "reading our sign-in", status: r } }
+        b.truncate(n)
+        .Some(b)
+    }
+    fn save(secret: [u8]) fails { Error } {
+        let r = MacCalls.key_set(name, "spotify", secret, if quiet { 1 } else { 0 })
+        if r != 0 { fail .Keychain { doing: "keeping our sign-in", status: r } }
+    }
+    fn erase() fails { Error } {
+        let r = MacCalls.key_delete(name, "spotify", if quiet { 1 } else { 0 })
+        if r != 0 && r != KEY_NOT_FOUND { fail .Keychain { doing: "removing our sign-in", status: r } }
+    }
+}
+
+priv const KEY_NOT_FOUND: i32 = -25300
+
+/// Where the steps of our work are told, without tokens, keys or whole addresses.
+pub shareable service Journal {
+    fn note(line: str);
+}
+
+pub layer Journal.Quiet: Journal { fn note(_line: str) {} }
+
+/// To standard error, when `on`.
+pub layer Journal.Stderr(on: bool): Journal needs { std.sys.Stdio } {
+    fn note(line: str) { if on { std.sys.Stdio.eprintln("spot: $line") } }
+}
+
+/// What a session needs around it.
+pub bundle World = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, Web, Vault, Disk, Journal }

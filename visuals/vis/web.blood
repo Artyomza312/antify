@@ -1,0 +1,73 @@
+namespace visuals.vis
+
+// Shows the page at localhost. Only this computer reaches it, and it only gives out the page's files and the one visual.
+
+priv const FILES: [str; 6] = ["index.html", "page.css", "page.js", "ear.js", "screen.js", "visuals.wasm"]
+
+priv fn kind_of(name: str) -> str {
+    if name.ends_with(".html") { "text/html; charset=utf-8" } else if name.ends_with(".js") { "text/javascript; charset=utf-8" } else if name.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if name.ends_with(".wasm") { "application/wasm" } else { "text/plain; charset=utf-8" }
+}
+
+/// The folder of the page: `site` beside the program, or here in the source.
+priv fn site_folder() -> str needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let own = std.path.parent(std.sys.Process.self_path() ?? ".") ?? "."
+    for f in [std.path.join(own, "site"), "visuals/page/site", "page/site", "site"] {
+        if std.sys.Fs.exists(std.path.join(f, "visuals.wasm")) ?? false { return f.clone() }
+    }
+    fail Failed { text: "the page is not here: `page/build.sh` makes it, and it belongs in a folder `site` beside vis" }
+}
+
+priv fn answer(peer: std.os.Fd, site: str, file: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // A browser opens lines it says nothing on: those may not hold up the others.
+    let tries: u64 = 0
+    while std.sys.Net.readable(peer)? == 0 {
+        if tries == 40 { return }
+        tries += 1
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(peer, mut got, 16384)?
+    let asked = got.to_str() ?? ""
+    let words = asked.split(" ")
+    let local = asked.contains("\nHost: localhost:") || asked.contains("\nHost: 127.0.0.1:") || asked.contains("\nhost: localhost:")
+    let name: str = if words.len() > 1 { words[1].split("?")[0].replace("/", "") } else { "" }
+    if name == "" { name = "index.html" }
+    let path: str = ""
+    if local && words[0] == "GET" {
+        for f in FILES { if f == name { path = std.path.join(site, name) } }
+        if name == "yours.wgsl" && file != "" { path = file.clone() }
+    }
+    let body: Vec<u8> = if path == "" { [] } else { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => {
+        path = ""
+        []
+    } } }
+    let status: str = if path == "" { "404 Not Found" } else { "200 OK" }
+    let mine: str = if name == "yours.wgsl" { "x-vis: 1\r\n" } else { "" }
+    let head: str = "HTTP/1.1 $status\r\ncontent-type: ${kind_of(name)}\r\ncontent-length: ${body.len()}\r\ncache-control: no-store\r\n${mine}connection: close\r\n\r\n"
+    std.sys.Net.send(peer, std.bytes.of_str(head))?
+    std.sys.Net.send(peer, body)?
+}
+
+/// `file` is read again whenever it changes; the name of a visual that comes with it only chooses that one.
+priv fn web(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let built = visuals.built_in(name).is_some()
+    let file: str = if built { "" } else { name.clone() }
+    let site = site_folder()?
+    let port: u16 = 4848
+    let line = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})? } catch { _ => {
+        // Taken: any other will do.
+        try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => fail Failed { text: "no port is free" } }
+    } }
+    defer { let _ = try std.sys.Net.close(move line) }
+    port = std.sys.Net.local_port(line) ?? port
+    say("http://localhost:$port/${if built { "#$name" } else if file != "" { "?yours" } else { "" }}   (Ctrl-C ends it)")
+    let running: bool = true
+    while running {
+        let peer = try { std.sys.Net.accept(line)? } catch { std.sys.IoError { .. } => continue }
+        // A browser may leave in the middle; the next one is served all the same.
+        let gone = (try answer(peer, site, file)).is_err()
+        if (try std.sys.Net.close(move peer)).is_err() || gone { continue }
+    }
+}

@@ -1,0 +1,164 @@
+/// Background bridge between the "Ask AI" chat page and `scripts/antify-ask.sh` (`agy --print`).
+/// Honest v1: runs `std.sys.Process.run_status` on a background thread and posts the complete
+/// reply when the command exits (not chunk-by-chunk streaming). No credentials are stored or logged.
+namespace bloodify
+
+pub struct ChatTurn {
+    pub from_user: bool
+    pub text: str
+    pub failed: bool = false
+}
+
+pub struct ChatState {
+    pub draft: str = ""
+    pub turns: Vec<ChatTurn> = []
+    pub busy: bool = false
+    pub checked: bool = false
+    pub ready: bool = false
+    pub status: str = ""
+    pub error: str = ""
+    pub new_next: bool = false
+    pub bridge: str = ""
+    pub library_dir: str = ""
+}
+
+pub enum ToChat {
+    Check
+    Ask { prompt: str, new_session: bool }
+    Quit
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+/// Resolves `scripts/antify-ask.sh` from `ANTIFY_BRIDGE`, cwd, or beside the running binary.
+pub fn resolve_bridge() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let from_env = std.sys.Env.var("ANTIFY_BRIDGE") ?? ""
+    if !from_env.is_empty() { return from_env }
+    let local = "scripts/antify-ask.sh"
+    if fs_exists(local) { return local }
+    if (try std.sys.Process.self_path()).ok() is .Some(exe) {
+        if (try std.path.parent(exe)).ok() is .Some(dir) {
+            let beside = "$dir/scripts/antify-ask.sh"
+            if fs_exists(beside) { return beside }
+            let up = "$dir/../../scripts/antify-ask.sh"
+            if fs_exists(up) { return up }
+        }
+    }
+    local
+}
+
+/// Resolves the music library folder to add to antify's local folder scanner.
+pub fn resolve_library_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let from_env = std.sys.Env.var("ANTIFY_LIBRARY_DIR") ?? ""
+    if !from_env.is_empty() { return from_env }
+    let ws = std.sys.Env.var("ANTIFY_AGENT_WORKSPACE") ?? ""
+    if !ws.is_empty() { return "$ws/library" }
+    let repo_lib = "agent-workspace/library"
+    if fs_exists(repo_lib) { return repo_lib }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/Music/antify"
+}
+
+priv fn format_chat_error(exit_code: i64, stdout: str, stderr: str, timed_out: bool) -> str {
+    if timed_out {
+        return "Timed out waiting for agy (5 minute limit). Try a smaller request or check network/proxy."
+    }
+    let detail = stderr.trim()
+    let combined = if detail.is_empty() { stdout.trim() } else { detail.clone() }
+    let low = std.text.lower(combined)
+    if exit_code == 127 || low.contains("not found on path") || low.contains("command not found") {
+        return "agy CLI not found. Install Antigravity CLI (agy) and run 'agy login' in a terminal."
+    }
+    if low.contains("login") || low.contains("not logged in") || low.contains("unauthenticated") || low.contains("sign in") || low.contains("unauthorized") {
+        return "agy is not signed in or authentication failed. Run 'agy login' in a terminal. Details: $combined"
+    }
+    if combined.is_empty() {
+        return "antify-ask.sh failed with exit code $exit_code."
+    }
+    if exit_code != 0 {
+        return "antify-ask.sh exited with code $exit_code: $combined"
+    }
+    combined
+}
+
+/// Background worker thread for the Ask AI chat page. Stops cleanly when `inbox` closes or receives `.Quit`.
+/// `bridge` and `library_dir` are resolved on the main thread because `std.sys.Env` is not shareable across forks.
+pub fn chat_on(bridge: str, library_dir: str, inbox: std.sync.Channel<ToChat>, news: std.sync.Channel<News>, wake: () -> ()) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let m = (try inbox.recv()).ok() ?? return
+        match m {
+            .Quit => return
+            .Check => {
+                if !fs_exists(bridge) {
+                    let _ = news.try_send(.ChatChecked {
+                        ok: false,
+                        text: "Bridge script not found ($bridge). Run from the antify repo or set ANTIFY_BRIDGE.",
+                        bridge: bridge.clone(),
+                        library_dir: library_dir.clone(),
+                    })
+                    wake()
+                    continue
+                }
+                let cmd = std.sys.command("bash")
+                cmd.args = [bridge.clone(), "--check"]
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                cmd.timeout_ns = 15_000_000_000
+                let res = try std.sys.Process.run_status(cmd)
+                match res {
+                    .Ok(out) => {
+                        let code: i64 = match out.status { .Code { code } => code.to_i64(), .Signal { number } => 0 - number.to_i64(), .Unknown => -1 }
+                        if code == 0 {
+                            let _ = news.try_send(.ChatChecked { ok: true, text: out.stdout.trim(), bridge: bridge.clone(), library_dir: library_dir.clone() })
+                        } else {
+                            let err = format_chat_error(code, out.stdout, out.stderr, out.timed_out)
+                            let _ = news.try_send(.ChatChecked { ok: false, text: err, bridge: bridge.clone(), library_dir: library_dir.clone() })
+                        }
+                    }
+                    .Err(e) => {
+                        let _ = news.try_send(.ChatChecked { ok: false, text: "Could not run bridge ($bridge): $e", bridge: bridge.clone(), library_dir: library_dir.clone() })
+                    }
+                }
+                wake()
+            }
+            .Ask { prompt, new_session } => {
+                if !fs_exists(bridge) {
+                    let _ = news.try_send(.ChatReply {
+                        ok: false,
+                        text: "",
+                        error: "Bridge script not found ($bridge). Run from the antify repo or set ANTIFY_BRIDGE.",
+                    })
+                    wake()
+                    continue
+                }
+                let cmd = std.sys.command("bash")
+                cmd.args = if new_session { [bridge.clone(), "--new", prompt] } else { [bridge.clone(), prompt] }
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                // Allow up to 5 minutes for metadata lookup, yt-dlp download, ffmpeg tagging, and LRCLIB fetch.
+                cmd.timeout_ns = 300_000_000_000
+                let res = try std.sys.Process.run_status(cmd)
+                match res {
+                    .Ok(out) => {
+                        let code: i64 = match out.status { .Code { code } => code.to_i64(), .Signal { number } => 0 - number.to_i64(), .Unknown => -1 }
+                        if code == 0 && !out.timed_out {
+                            let body = out.stdout.trim()
+                            let reply = if body.is_empty() { "(agy returned no text output)" } else { body }
+                            let _ = news.try_send(.ChatReply { ok: true, text: reply, error: "" })
+                        } else {
+                            let err = format_chat_error(code, out.stdout, out.stderr, out.timed_out)
+                            let partial = out.stdout.trim()
+                            let _ = news.try_send(.ChatReply { ok: false, text: partial, error: err })
+                        }
+                    }
+                    .Err(e) => {
+                        let _ = news.try_send(.ChatReply { ok: false, text: "", error: "Failed to run bash $bridge: $e" })
+                    }
+                }
+                wake()
+            }
+        }
+    }
+}

@@ -1,0 +1,124 @@
+/// The words of Soloist's local WebSocket: JSON, one message each. https://developer.spotify.com/documentation/soloist
+namespace soloist
+
+@derive(Copy, Eq, Show)
+pub enum Status { Idle, Playing, Paused, Buffering }
+@derive(Copy, Eq, Show)
+pub enum Repeat { Off, All, One }
+
+/// What plays, as Soloist says it.
+@derive(Eq)
+pub struct Now {
+    pub status: Status = .Idle
+    pub uri: str = ""
+    pub name: str = ""
+    pub by: str = ""
+    pub album: str = ""
+    pub cover: str = ""
+    pub ms: u64 = 0
+    /// The list it was started from, "" for a plain list of songs.
+    pub context: str = ""
+    /// The place at the wall-clock time `since_ms`; it moves on `speed` times as fast as the clock.
+    pub at_ms: u64 = 0
+    pub since_ms: i64 = 0
+    pub speed: f64 = 0.0
+    pub volume: u64 = 0
+    pub shuffle: bool = false
+    pub repeat: Repeat = .Off
+    /// Whether this is the device that Spotify plays on.
+    pub active: bool = false
+    /// "low", "normal", "high", "very_high", "lossless", or "" when it does not say.
+    pub quality: str = ""
+    /// Of a lossless song, 0 when it does not say.
+    pub bits: u64 = 0
+}
+
+/// The place in the song at a wall-clock time.
+pub fn Now.place(n: Now, wall_ms: i64) -> u64 {
+    let on = (std.num.max(wall_ms - n.since_ms, 0).to_f64() * n.speed).to_i64()
+    std.num.min((n.at_ms.to_i64() + on).to_u64(), if n.ms > 0 { n.ms } else { std.u64.MAX })
+}
+
+/// A song that comes next. Soloist names only the first few; the others have just their address.
+@derive(Eq)
+pub struct Entry { pub uri: str, pub name: str, pub by: str, pub ms: u64, pub queued: bool }
+
+priv enum Heard { Auth(bool), Changed, Queue(Vec<Entry>), Refused(str), Nothing }
+
+priv fn dig(v: std.json.Value, path: str) -> Option<view std.json.Value> {
+    let cut = path.find("/") ?? path.len()
+    let here = if v.is_array() { v.at_view(std.num.parse_u64(path[0..cut]) ?? std.u64.MAX) } else { v.get_view(path[0..cut]) }
+    let .Some(next) = here else { return .None }
+    if next.is_null() { return .None }
+    if cut == path.len() { return .Some(next) }
+    dig(next, path[cut + 1..])
+}
+priv fn text(v: std.json.Value, path: str) -> str { if dig(v, path) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn number(v: std.json.Value, path: str) -> f64 { if dig(v, path) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+priv fn whole(v: std.json.Value, path: str) -> u64 { std.f64.max(number(v, path), 0.0).to_u64() }
+priv fn yes(v: std.json.Value, path: str) -> bool { if dig(v, path) is .Some(x) { x.as_bool() ?? false } else { false } }
+priv fn count(v: std.json.Value, path: str) -> u64 { if dig(v, path) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 } }
+
+priv const NAME: str = "decorations/identity/name"
+priv fn creators(v: std.json.Value, at: str) -> str { std.text.join([text(v, "$at/decorations/creators/$i/entity/$NAME") for i in 0..count(v, "$at/decorations/creators")], ", ") }
+
+priv fn take_song(mut n: Now, v: std.json.Value) {
+    n.uri = text(v, "item/uri")
+    n.name = text(v, "item/$NAME")
+    n.by = creators(v, "item")
+    n.album = text(v, "item/decorations/parent/entity/$NAME")
+    n.ms = whole(v, "item/decorations/playback/duration_ms")
+    n.cover = ""
+    let covers = "item/decorations/visual_identity/cover"
+    for i in 0..count(v, covers) { if n.cover.is_empty() || text(v, "$covers/$i/size") == "large" { n.cover = text(v, "$covers/$i/url") } }
+}
+priv fn take_status(mut n: Now, v: std.json.Value) { n.status = match text(v, "status") { "playing" => .Playing, "paused" => .Paused, "buffering" => .Buffering, _ => .Idle } }
+priv fn take_place(mut n: Now, v: std.json.Value) {
+    n.at_ms = whole(v, "position/position_ms")
+    n.since_ms = number(v, "position/timestamp_ms").to_i64()
+    n.speed = number(v, "position/speed")
+}
+priv fn take_options(mut n: Now, v: std.json.Value) {
+    n.shuffle = yes(v, "options/shuffle")
+    n.repeat = match text(v, "options/repeat") { "context" => .All, "track" => .One, _ => .Off }
+}
+
+/// Takes in one message; `n` is what plays afterwards.
+priv fn understand(message: [u8], mut n: Now) -> Heard {
+    let v = std.json.Value.parse_bytes(message) ?? return .Nothing
+    match text(v, "type") {
+        "auth_state" => {
+            n.active = yes(v, "is_active")
+            return .Auth(yes(v, "logged_in"))
+        },
+        "playback_state" => {
+            take_song(mut n, v)
+            take_status(mut n, v)
+            take_place(mut n, v)
+            take_options(mut n, v)
+            n.context = text(v, "context/uri")
+            n.volume = whole(v, "volume")
+            n.active = yes(v, "is_active")
+            let q = text(v, "audio_quality/tier")
+            n.quality = if q == "unknown" { "" } else { q }
+            n.bits = whole(v, "audio_quality/source_bit_depth")
+        },
+        "track_changed" => take_song(mut n, v),
+        "playback_changed" => take_status(mut n, v),
+        "volume_changed" => { n.volume = whole(v, "volume") },
+        "device_changed" => { n.active = yes(v, "is_active") },
+        "context_changed" => { n.context = text(v, "context/uri") },
+        "options_changed" => take_options(mut n, v),
+        "position_sync" => take_place(mut n, v),
+        "queue_changed" => return .Queue([Entry {
+            uri: text(v, "upcoming/$i/item/uri"), name: text(v, "upcoming/$i/item/$NAME"), by: creators(v, "upcoming/$i/item"),
+            ms: whole(v, "upcoming/$i/item/decorations/playback/duration_ms"), queued: text(v, "upcoming/$i/source") == "queue",
+        } for i in 0..count(v, "upcoming")]),
+        "error" => return .Refused(text(v, "message")),
+        _ => return .Nothing,
+    }
+    .Changed
+}
+
+/// A command; `more` is JSON behind a comma, or "".
+priv fn command(name: str, more: str = "") -> str { "{\"type\":\"command\",\"command\":\"$name\"$more}" }

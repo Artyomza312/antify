@@ -1,0 +1,9 @@
+/// Checks and times `vorbis` on real files. Not part of the app.
+Package {
+    name: "vorbis_check"
+    entry: "vorbis_check.main"
+    deps: [
+        Dep { name: "vorbis" }
+    ]
+    caps: [.Fs, .Stdio, .Env]
+}

@@ -1,0 +1,45 @@
+/// `bloodify`: the Mac app. Its window (`pkg/ui`), the player's threads, and the model between them.
+Package {
+    name: "bloodify"
+    entry: "bloodify.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "sound", allow_ffi: true }
+        Dep { name: "vorbis" }
+        Dep { name: "visuals" }
+        Dep { name: "visuals.linux" }
+        Dep { name: "visuals.metal", allow_ffi: true }
+        Dep { name: "librespot", allow_ffi: true }
+        Dep { name: "soloist", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bl_*"]
+        macos: Link {
+            c_sources: ["mac/bloodify.m"]
+            c_flags: ["-std=c17", "-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["Cocoa", "MediaPlayer", "Metal", "QuartzCore", "IOSurface", "CoreAudio"]
+        }
+        linux: Link {
+            c_sources: ["linux/bloodify.c"]
+            c_flags: [
+                "-std=c17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-I/usr/include/glib-2.0",
+                // glibconfig.h lives in a multiarch dir on Debian/Ubuntu and in /usr/lib on Arch/Fedora; clang ignores -I dirs that do not exist.
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+                "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include",
+                "-I/usr/lib/glib-2.0/include",
+                "-I/usr/include/libmount",
+                "-I/usr/include/blkid",
+                "-I/usr/include/gio-unix-2.0",
+            ]
+            libs: ["pthread", "gio-2.0", "gobject-2.0", "glib-2.0"]
+        }
+    }
+}

@@ -1,0 +1,545 @@
+/// One page's Bloodify: a state of its own, drawn by the app's code, kept like the engine's.
+namespace bloodify.panel
+
+pub linear struct Panel {
+    s: bloodify.State
+    look: bloodify.Look
+    scene: ui.Scene<bloodify.Msg>
+    sh: ui.Window
+    end: bloodify.wire.End
+    /// An engine is there and has told how things are.
+    linked: bool = false
+    /// It has been before: what the page shows is its own.
+    met: bool = false
+    /// What waits to be sent, packed, and what the page takes just now.
+    out: Vec<Vec<u8>> = []
+    taken: Vec<u8> = []
+    /// How often what plays was told; what is heard of the place counts when the engine had heard all of it.
+    sent: u64 = 0
+    orders: u64 = 0
+    /// The place the engine told last: the playing, ms, whether it runs, when, and whether it counts.
+    heard: bloodify.Now = bloodify.Now {}
+    sure: bool = false
+    stirs: u64 = 0
+    kept: str = ""
+    kept_stirs: u64 = 0
+    kept_at: u64 = 0
+    /// Pictures that were asked for.
+    waits: Vec<bloodify.Want> = []
+    /// For the page to do: a line each, "copy TEXT", "fullscreen".
+    wishes: Vec<str> = []
+    css: (f32, f32)
+    k: f32
+    zoomed: f32 = 1.0
+    seen: bool = true
+    /// Where the pointer is, in points of the program.
+    pointer: f32 = -1.0
+    t: u64 = 0
+    stage: Stage = Stage {}
+}
+
+@export("bp_open")
+pub fn open(w: f32, h: f32, k: f32) -> u64 {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(w, h, "Bloodify", .Dark, .Headless { scale: if k > 1.5 { .Retina2x } else { .Scale1x } })
+        let kind: bloodify.Type = .SerifGeist
+        bloodify.set_type(mut sh, kind, "fonts")
+        let p = Panel { s: bloodify.State { w, h, scale: k, in_panel: true }, look: bloodify.Look.new(kind, k), scene: ui.Scene.open<bloodify.Msg>(1024, w, h), sh, end: bloodify.wire.End.page(0), css: (w, h), k }
+        match std.hot.try_box_new(move p) {
+            .Ok(raw) => raw
+            .Err(p) => {
+                close(move p)
+                0
+            }
+        }
+    }
+}
+
+fn close(move p: Panel) {
+    let Panel { look, .. } = move p
+    look.close()
+}
+@export("bp_close")
+pub fn shut(raw: u64) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    close(move p)
+}
+
+// What the page and the engine say
+
+/// The page is about to have a line to an engine: the first word on it.
+@export("bp_link")
+pub fn link(raw: u64) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    p.linked = false
+    p.sure = false
+    p.sent = 0
+    p.out = [bloodify.wire.packed_page(.Hello { version: bloodify.wire.VERSION, page: true })]
+    if !p.seen { p.out.push(bloodify.wire.packed_page(.Shows(false))) }
+    std.hot.box_put(raw, move p)
+}
+
+/// The length of the next message for the engine, 0 for none; `bp_copy` copies it.
+@export("bp_take")
+pub fn take(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    p.taken = if p.out.is_empty() { [] } else { (try p.out.remove(0)).ok() ?? [] }
+    let n = p.taken.len().to_u32()
+    std.hot.box_put(raw, move p)
+    n
+}
+/// The length of the next wish for the page itself.
+@export("bp_wish")
+pub fn wish(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    p.taken = []
+    if !p.wishes.is_empty() { p.taken.push_str((try p.wishes.remove(0)).ok() ?? "") }
+    let n = p.taken.len().to_u32()
+    std.hot.box_put(raw, move p)
+    n
+}
+/// A sign the page draws and doesn't have yet.
+@export("bp_sign")
+pub fn sign(raw: u64, name: [u8], size: u32, weight: u32, w: u32, h: u32, scale: u32) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    say(mut p.out, .Sign { name: std.text.from_utf8_lossy(name), size, weight, w, h, scale })
+    std.hot.box_put(raw, move p)
+}
+/// The length of what `bp_hear` has for the page.
+@export("bp_taken")
+pub fn taken(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    let n = p.taken.len().to_u32()
+    std.hot.box_put(raw, move p)
+    n
+}
+@export("bp_copy")
+pub fn copy(raw: u64, mut out: [u8]) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    for i in 0..std.num.min(out.len(), p.taken.len()) { out[i] = p.taken[i] }
+    p.taken = []
+    std.hot.box_put(raw, move p)
+}
+
+/// What the engine says. 0: it speaks another version. 1: understood; 2: a picture for `url`, whose bytes the page decodes and
+/// hands back to `bp_picture`; 3: a sign, for the page's own table. `bp_copy` copies those. 4: nothing that shows.
+@export("bp_hear")
+pub fn hear(raw: u64, t_ns: u64, bytes: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    p.t = std.num.max(p.t, t_ns)
+    let out: u32 = match bloodify.wire.read_engine(bytes) {
+        .Some(m) => p.told(move m)
+        .None => 0
+    }
+    std.hot.box_put(raw, move p)
+    out
+}
+
+fn say(mut out: Vec<Vec<u8>>, m: bloodify.wire.FromPage) { out.push(bloodify.wire.packed_page(m)) }
+
+fn Panel.told(mut p: Panel, move m: bloodify.wire.FromEngine) -> u32 {
+    let cmds = ui.Cmds.new<bloodify.Msg>()
+    match move m {
+        .Hello { version, id, kept, guest, asking, no_entry, offline, folders } => {
+            if version != bloodify.wire.VERSION { return 0 }
+            p.end = bloodify.wire.End.page(id)
+            p.linked = true
+            if !p.met { bloodify.wire.restore_kept(mut p.s, kept) }
+            p.kept = kept
+            p.s.ticket = std.num.max(p.s.ticket, id << 32)
+            p.s.folders = folders
+            p.s.guest = guest
+            p.s.offline = offline
+            p.s.no_entry = no_entry
+            if asking { p.s.who = .Asking } else if guest { p.s.who = .Guest }
+            // What the page shows is asked for anew: an engine only tells of lists it was asked for.
+            if p.s.place is .List(u) { p.s.asks.push(if u == bloodify.LOCAL { .Folders(p.s.folders.clone()) } else { .List(u.clone()) }) }
+            for x in p.waits { say(mut p.out, .Picture(x.url.clone())) }
+            p.met = true
+            p.stage.on = false
+        }
+        .News { news: n, numbers } => {
+            if n is .List { list, .. } && list.uri == p.s.no_list { p.s.no_list = "" }
+            let waited = p.s.when_here is .Some(_)
+            let asks = std.mem.replace(mut p.s.asks, [])
+            let copy = if numbers.is_empty() { bloodify.News.Pretend } else { n.clone() }
+            p.s.news(move n, mut cmds)
+            p.end.numbered(p.s.lib.songs, copy, numbers)
+            p.s.asks = asks
+            // Only a list that was waited for to be played gives the player anything to do.
+            if !(waited && p.s.when_here is .None) { p.s.orders = [] }
+        }
+        .Change { ticket, edit, names } => {
+            p.end.learn(mut p.s.lib.songs, names)
+            if p.end.read_edit(edit) is .Some(x) { p.s.lib.edit(ticket, x) }
+            p.s.sift()
+            p.s.shelve()
+        }
+        .Play(t) => {
+            if p.end.hear(mut p.s, t) is .Taken { song, .. } && song {
+                p.sure = false
+                p.s.want_words()
+            }
+        }
+        .Place { ticket, ms, on, seen } => if seen == p.sent {
+            p.heard = bloodify.Now { ticket, ms, playing: on, at_ns: p.t }
+            p.sure = true
+        }
+        .Folders(xs) => p.s.folders = xs
+        .Sound { turn, from, heard, on, samples } => {
+            p.stage.take(p.t, turn, from, heard, on, samples)
+            return 4
+        }
+        .Own(xs) => {
+            p.stage.owns = xs
+            p.stage.id = ""
+            p.stage_looks()
+        }
+        .Say { text, grave } => p.s.say(text, if grave { .Grave } else { .Plain }, mut cmds)
+        .Picture { url, bytes } => {
+            // The address, a zero, the picture.
+            p.taken = []
+            p.taken.push_str(url)
+            p.taken.push(0)
+            p.taken.push_bytes(bytes)
+            return 2
+        }
+        .Sign { name, size, weight, w, h, scale, mask } => {
+            p.taken = []
+            p.taken.push_str("$name/$size/$weight/${w}x$h/$scale")
+            p.taken.push(0)
+            p.taken.push_bytes(mask)
+            p.scene.invalidate()
+            return 3
+        }
+    }
+    if p.s.orders.is_empty() { p.stirs = p.s.stirs }
+    p.later(move cmds)
+    p.scene.invalidate()
+    1
+}
+
+/// Has messages come later that were wished for outside of an event.
+fn Panel.later(mut p: Panel, move cmds: ui.Cmds<bloodify.Msg>) {
+    let those: Vec<(u64, bloodify.Msg)> = []
+    while cmds.pop() is .Some(e) { if e is .After { delay_ns, msg } { those.push((delay_ns, msg.clone())) } }
+    if those.is_empty() { return }
+    send(mut p.s, p.look, mut p.scene, those)
+}
+fn send(mut s: bloodify.State, look: bloodify.Look, mut scene: ui.Scene<bloodify.Msg>, those: Vec<(u64, bloodify.Msg)>) {
+    ui.dispatch_with(mut scene, mut s, .Nothing, { s, mut v => bloodify.draw(mut v, look, s) }, { mut _s, move _m, move c =>
+        for x in those { c.after(std.time.nanos(x.0), x.1.clone()) }
+        c
+    })
+}
+
+/// Whether anybody sees the page.
+@export("bp_shows")
+pub fn shows(raw: u64, on: bool) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    if on != p.seen {
+        p.seen = on
+        if p.linked { say(mut p.out, .Shows(on)) }
+        if !on { p.keep() }
+        p.scene.invalidate()
+    }
+    std.hot.box_put(raw, move p)
+}
+
+fn Panel.keep(mut p: Panel) {
+    p.kept_at = p.t
+    p.kept_stirs = p.s.stirs
+    if !p.linked { return }
+    let text = bloodify.wire.kept_of(mut p.s)
+    if text == p.kept { return }
+    say(mut p.out, .Keep(text.clone()))
+    p.kept = text
+}
+
+/// Hands on what the state wants of others.
+fn Panel.pass(mut p: Panel) {
+    let asks = std.mem.replace(mut p.s.asks, [])
+    for a in move asks {
+        match move a {
+            .Change { ticket, edit, songs } => {
+                let names: Vec<bloodify.wire.Named> = []
+                let told = p.end.tell_edit(p.s.lib.songs, edit, mut names)
+                say(mut p.out, .Change { ticket, of: .None, edit: told, songs, names })
+            }
+            .TakeBack { ticket, of } => if p.s.lib.waiting_edit(ticket) is .Some(edit) {
+                let names: Vec<bloodify.wire.Named> = []
+                let told = p.end.tell_edit(p.s.lib.songs, edit, mut names)
+                say(mut p.out, .Change { ticket, of: .Some(of), edit: told, songs: [], names })
+            }
+            .List(u) => {
+                let has = p.s.lib.list(u) is .Some(_)
+                say(mut p.out, .Ask { ask: .List(u), has })
+            }
+            x => {
+                if x is .Library { p.look.covers.forget_missing() }
+                say(mut p.out, .Ask { ask: x, has: false })
+            }
+        }
+    }
+    if !p.s.warm.is_empty() {
+        say(mut p.out, .Warm(p.s.warm.clone()))
+        p.s.warm = ""
+    }
+    for w in std.mem.replace(mut p.s.wishes, []) {
+        match w {
+            .Copy(x) => p.wishes.push("copy $x")
+            .Fullscreen => p.wishes.push("fullscreen")
+            .Folder => say(mut p.out, .ChooseFolder)
+            .Reveal(x) => say(mut p.out, .Reveal(x.clone()))
+            _ => {}
+        }
+    }
+    if p.s.stirs == p.stirs && p.s.orders.is_empty() { return }
+    p.stirs = p.s.stirs
+    let orders: Vec<bloodify.wire.Do> = []
+    for o in std.mem.replace(mut p.s.orders, []) {
+        match o {
+            .Play { ticket, uri, from_ms, .. } => orders.push(.Play { ticket, uri: uri.clone(), from_ms })
+            .Ready { ticket, uri } => orders.push(.Ready { ticket, uri: uri.clone() })
+            .NoNext => orders.push(.NoNext), .Pause => orders.push(.Pause), .Resume => orders.push(.Resume), .Stop => orders.push(.Stop)
+            .Seek(ms) => orders.push(.Seek(ms))
+            .Volume(_) | .Eq(_) => {}
+        }
+    }
+    let t = p.end.tell(p.s)
+    if t.is_empty() && orders.is_empty() { return }
+    p.sent += 1
+    p.sure = false
+    say(mut p.out, .Play { told: t, orders })
+}
+
+// What happens on the page
+
+/// One thing that happened, or none (`kind` 0), and the picture after it. Answers in how many ms it wants to be called again: 0 at
+/// the next picture, a million for not at all.
+@export("bp_step")
+pub fn step(raw: u64, t_ns: u64, today_ms: f64, hour: u32, kind: u32, mods: u32, a: i32, b: i32) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 1_000_000 }
+    let out: u32 = provide { ui.WindowHost } {
+        p.t = std.num.max(p.t, t_ns)
+        p.s.today_ms = today_ms.to_i64()
+        p.s.hour = hour.to_u64()
+        p.tick()
+        if kind == ui.engine.EV_MOVE { p.pointer = b.to_f32() / 16.0 }
+        if kind != 0 { happen(mut p.s, p.look, mut p.scene, mut p.sh, ui.engine.HostEvent { kind, mods, a, b, t_ns: p.t }) }
+        if p.linked { p.pass() } else { p.s.orders = [] }
+        if p.s.zoom != p.zoomed {
+            p.zoomed = p.s.zoom
+            let _ = p.sh.set_ui_scale((p.s.zoom * 1000.0 + 0.5).to_u64())
+            p.fit()
+        }
+        if p.seen {
+            let apart = p.apart()
+            if apart != p.look.apart {
+                p.look.apart = apart
+                p.scene.invalidate()
+            }
+            p.stage_follow()
+            p.paint()
+        }
+        p.next()
+    }
+    std.hot.box_put(raw, move p)
+    out
+}
+
+/// The clock of what plays: the engine tells where it is now and then, between that it goes on by itself.
+fn Panel.tick(mut p: Panel) {
+    let was = p.s.play.at_ms
+    if p.sure {
+        let n = p.heard
+        if n.playing { n.ms += (p.t - n.at_ns) / 1_000_000 }
+        n.playing = false
+        p.s.place_told(n, 0, p.t)
+        if song_ms(p.s) is .Some(ms) && p.s.play.at_ms > ms { p.s.play.at_ms = ms }
+    }
+    // The page itself moves the line and the clock; only the words that are sung want another picture.
+    if p.s.play.at_ms != was && (!p.s.play.on || p.look.apart == 0 || p.verse(was) != p.verse(p.s.play.at_ms)) { p.scene.invalidate() }
+    if p.s.stirs != p.kept_stirs && p.t - p.kept_at > 3_000_000_000 { p.keep() }
+}
+
+fn happen(mut s: bloodify.State, look: bloodify.Look, mut scene: ui.Scene<bloodify.Msg>, mut sh: ui.Window, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+        let .Some(i) = sh.event_input(ev, 0.0, 0.0) else { return }
+        scene.input_with(mut s, i, { s, mut v => bloodify.draw(mut v, look, s) }, { mut s, move m, move c =>
+            bloodify.on(mut s, move m, mut c)
+            c
+        })
+        return
+    }
+    let _ = ui.engine.route_event_tick_with(ev, mut scene, mut s, { s, mut v => bloodify.draw(mut v, look, s) }, { mut s, move m, move c =>
+        bloodify.on(mut s, move m, mut c)
+        c
+    })
+    let _ = ui.engine.dispatch_host_event_with(ev, mut scene, mut s, { s, mut v => bloodify.draw(mut v, look, s) }, { mut s, move m, move c =>
+        bloodify.on(mut s, move m, mut c)
+        c
+    })
+}
+
+fn draw_it(s: bloodify.State, look: bloodify.Look, mut scene: ui.Scene<bloodify.Msg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    let k = scene.step_host_with(s, mut sh, { s, mut v => bloodify.draw(mut v, look, s) })
+    if !(k is .Idle) { let _ = sh.present_offscreen(mut scene, k, true) }
+}
+
+fn Panel.paint(mut p: Panel) needs { ui.WindowHost } {
+    draw_it(p.s, p.look, mut p.scene, mut p.sh)
+    for x in p.look.covers.trim() { p.sh.release_image(x) }
+    for x in p.look.covers.take_wanted() {
+        if x.url.starts_with("sign:") {
+            let id = p.sh.upload_image(bloodify.draw_sign(x.url, x.side), x.side.to_u64(), x.side.to_u64())
+            p.look.covers.put(x.clone(), id, 0, [])
+            p.scene.invalidate()
+        } else {
+            if p.linked && !p.waits.any({ y => y.url == x.url }) { say(mut p.out, .Picture(x.url.clone())) }
+            p.waits.push(x.clone())
+        }
+    }
+}
+
+/// What of the song's place the page draws above the picture, as macOS does for the app: not under anything that lies over the bar,
+/// and not where the pointer is.
+fn Panel.apart(p: Panel) -> i32 {
+    let s = p.s
+    if !s.play.on || s.play.loading || !p.sure || !p.heard.playing || s.stage || (song_ms(s) ?? 0) == 0 || (s.who is .Out | .Waiting) { return 0 }
+    if s.menu is .Some(_) || s.side_menu || s.adder is .Some(_) || s.palette is .Some(_) || s.dialog is .Some(_) || s.tip.shown || s.drag is .Some(d) && d.live { return 0 }
+    let up = s.h - p.pointer
+    // With the line under the pointer the clock is drawn too: the picture is made anew for it anyway.
+    if s.play.held is .Some(_) || p.pointer >= 0.0 && up > 74.0 && up < 98.0 { return 0 }
+    if s.w >= 1200.0 { 3 } else { 1 }
+}
+/// Which line is sung at `ms`, from 1; 0 before the first and where none shows.
+fn Panel.verse(p: Panel, ms: u64) -> u64 { if (p.s.right is .Now | .Lyrics) && p.s.words is .Timed(vs) && bloodify.verse_at(vs, ms) is .Some(i) { i + 1 } else { 0 } }
+fn Panel.until_verse(p: Panel) -> u64 {
+    if (p.s.right is .Now | .Lyrics) && p.s.words is .Timed(vs) {
+        let next = if bloodify.verse_at(vs, p.s.play.at_ms) is .Some(i) { i + 1 } else { 0 }
+        // `verse_at` is a quarter of a second ahead.
+        if next < vs.len() { return std.num.clamp(vs[next].ms - std.num.min(p.s.play.at_ms + 230, vs[next].ms), 20, 5000) }
+    }
+    5000
+}
+/// The same for the page: 0 nothing, 1 the line, 3 the clock too.
+@export("bp_apart")
+pub fn apart(raw: u64) -> i32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    let out = p.look.apart
+    std.hot.box_put(raw, move p)
+    out
+}
+
+fn Panel.next(p: Panel) -> u32 {
+    let ms: u64 = 1_000_000
+    if p.s.stirs != p.kept_stirs { ms = 3010 }
+    if p.seen {
+        if p.scene.wants_frame_now() { return 0 }
+        if p.scene.next_deadline_ns() is .Some(at) { ms = std.num.min(ms, if at > p.t { (at - p.t) / 1_000_000 + 1 } else { 0 }) }
+        if p.s.play.on && !p.s.play.loading && p.sure && p.heard.playing {
+            ms = std.num.min(ms, if p.look.apart != 0 { p.until_verse() } else { 250 })
+        }
+    }
+    ms.to_u32()
+}
+
+/// A picture the page has decoded; without a width there is none.
+@export("bp_picture")
+pub fn picture(raw: u64, url: [u8], w: u32, h: u32, rgba: [u8]) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    let name = std.text.from_utf8_lossy(url)
+    provide { ui.WindowHost } {
+        let left: Vec<bloodify.Want> = []
+        for x in std.mem.replace(mut p.waits, []) {
+            if x.url != name {
+                left.push(x.clone())
+                continue
+            }
+            if p.look.covers.has(x) { continue }
+            let made: Option<image.Image> = .None
+            if w > 0 && h > 0 { made = (try square(rgba, w, h, x.side)).ok() }
+            if made is .Some(i) {
+                let id = p.sh.upload_image(i.pixels, x.side.to_u64(), x.side.to_u64())
+                let tokens = visuals.cover_tokens(i.pixels)
+                let tint = bloodify.tint_of(tokens)
+                p.look.covers.put(x.clone(), id, tint, tokens)
+            } else { p.look.covers.missing(x.clone()) }
+        }
+        p.waits = left
+    }
+    p.scene.invalidate()
+    std.hot.box_put(raw, move p)
+}
+
+@derive(Copy)
+struct NoPicture {}
+/// The middle of a picture that isn't square, `side` pixels wide.
+fn square(rgba: [u8], w: u32, h: u32, side: u32) -> image.Image fails { NoPicture } {
+    let s = std.num.min(w, h)
+    let cut: Vec<u8> = []
+    if w == h { cut = rgba.to_vec() } else {
+        let (x0, y0) = (((w - s) / 2).to_u64(), ((h - s) / 2).to_u64())
+        for y in 0..s.to_u64() {
+            let at = ((y0 + y) * w.to_u64() + x0) * 4
+            cut.push_bytes(rgba[at..at + s.to_u64() * 4])
+        }
+    }
+    try { image.resample(image.Image { w: s, h: s, pixels: cut }, side, side, .Lanczos)? } catch { _ => fail NoPicture {} }
+}
+
+@export("bp_size")
+pub fn size(raw: u64, w: f32, h: f32, k: f32, focused: bool) {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return }
+    p.css = (w, h)
+    p.k = k
+    p.s.focused = p.s.focused && focused
+    provide { ui.WindowHost } { p.fit() }
+    if focused && !p.s.focused { p.resized(true) }
+    std.hot.box_put(raw, move p)
+}
+
+fn Panel.fit(mut p: Panel) needs { ui.WindowHost } {
+    p.look.k = p.k * p.s.zoom
+    p.look.covers.scale = p.k * p.s.zoom
+    p.resized(p.s.focused)
+    happen(mut p.s, p.look, mut p.scene, mut p.sh, ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (p.s.w * 16.0).to_i32(), b: (p.s.h * 16.0).to_i32(), t_ns: p.t })
+}
+fn Panel.resized(mut p: Panel, focused: bool) {
+    resize(mut p.s, p.look, mut p.scene, p.css.0 / p.s.zoom, p.css.1 / p.s.zoom, focused, p.k)
+}
+fn resize(mut s: bloodify.State, look: bloodify.Look, mut scene: ui.Scene<bloodify.Msg>, w: f32, h: f32, focused: bool, scale: f32) {
+    ui.dispatch_with(mut scene, mut s, .Resized { w, h, focused, scale }, { s, mut v => bloodify.draw(mut v, look, s) }, { mut s, move m, move c =>
+        bloodify.on(mut s, move m, mut c)
+        c
+    })
+}
+
+fn is(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+/// What tests ask: 0 the place in ms, 1 how far the page is rolled, 2 its rows, 3 whether it plays, 4 songs in line of the person's own, 5 how loud, 6 songs chosen, 7 whether an engine is there, 8 a menu, 9 loading, 10 songs that follow, 11 the filter's length, 12 the song's length in ms, 13 what the ear hears next, in ms since the sound was counted anew, 14 the words: 1 on their way, 2 none, 3 as text, 4 line by line, 15 the line that is sung, from 1.
+@export("bp_ask")
+pub fn ask(raw: u64, what: u32) -> f64 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0.0 }
+    let out: f64 = match what {
+        0 => p.s.play.at_ms.to_f64(), 1 => p.s.off().to_f64(), 2 => p.s.row_count().to_f64(), 3 => is(p.s.play.on), 4 => p.s.queue.mine.len().to_f64(), 5 => p.s.volume.to_f64(), 6 => p.s.sel.len().to_f64()
+        7 => is(p.linked), 8 => is(p.s.menu is .Some(_)), 9 => is(p.s.play.loading), 10 => p.s.queue.rest.len().to_f64(), 11 => p.s.filter.len().to_f64(), 12 => (song_ms(p.s) ?? 0).to_f64(), 13 => p.stage.at.to_f64() / 44.1, 14 => (match p.s.words { .None => 0.0, .Loading => 1.0, .Missing => 2.0, .Plain(_) => 3.0, .Timed(_) => 4.0 }), 15 => p.verse(p.s.play.at_ms).to_f64(), _ => 0.0
+    }
+    std.hot.box_put(raw, move p)
+    out
+}
+/// The song in the player, as text for the page: its title and who sings it.
+@export("bp_song")
+pub fn song(raw: u64) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Panel>(raw) else { return 0 }
+    p.taken = []
+    if p.s.play.song is .Some(n) {
+        let x = p.s.lib.songs.get(n)
+        p.taken.push_str("${x.name}\n${x.by}")
+    }
+    let n = p.taken.len().to_u32()
+    std.hot.box_put(raw, move p)
+    n
+}
+fn song_ms(s: bloodify.State) -> Option<u64> { if s.play.song is .Some(n) { .Some(s.lib.songs.get(n).ms) } else { .None } }

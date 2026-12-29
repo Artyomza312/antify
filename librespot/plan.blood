@@ -1,0 +1,352 @@
+/// What a change of a list is, apart from sending it: which rows it means, also when the list moved under it, how the
+/// list looks afterwards, and the messages (playlist4's ListChanges) that say so.
+namespace librespot
+
+/// A row as it was when it was chosen: enough to find it again in a list that someone changed.
+/// It was number `copy` of `copies` rows that name the same thing; 0 copies when nobody counted.
+priv struct Pick { priv row: Row, priv copy: u64 = 0, priv copies: u64 = 0 }
+
+/// Between two rows. After a change elsewhere it is before `next` if that is still there, else after `prev`,
+/// else at the end. Without `prev` it is the start, without `next` the end.
+priv struct Place { priv next: Option<Pick> = .None, priv prev: Option<Pick> = .None }
+
+priv enum Plan {
+    Add { rows: Vec<Row>, place: Place }
+    Remove { picks: Vec<Pick> }
+    /// `block`: in the library's list, whose rows Spotify's web player moves by their numbers.
+    Move { picks: Vec<Pick>, place: Place, block: bool }
+    /// Another name for a folder. `spare` is a mark that nothing else has.
+    Retitle { group: str, name: str, spare: str }
+    Words { name: Option<str>, about: Option<str> }
+    /// Whether a playlist of the library shows on the profile.
+    Show { pick: Pick, on: bool }
+}
+
+/// How a list looks after a plan, and the operations that make it so.
+/// `based` says that the operations speak of indexes, `counted` that `rows` is the whole list.
+priv struct Shape { priv rows: Vec<Row>, priv ops: Vec<Vec<u8>>, priv based: bool, priv counted: bool = true }
+
+@derive(Copy)
+priv enum Spot { At(u64), Gone, Unclear }
+
+/// Whether two rows name the same thing. Local files are written with "+" or "%20" for a space, depending on who asks.
+priv fn same_thing(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !a.starts_with("spotify:local:") || !b.starts_with("spotify:local:") { return false }
+    let x = ""
+    let y = ""
+    std.enc.push_percent_decode_form_lossy(mut x, a)
+    std.enc.push_percent_decode_form_lossy(mut y, b)
+    x == y
+}
+
+priv fn pick_at(rows: Vec<Row>, i: u64) -> Pick {
+    let copy: u64 = 0
+    let copies: u64 = 0
+    // With a mark of its own a row needs no counting.
+    if rows[i].mark.is_empty() {
+        for k in 0..rows.len() {
+            if same_thing(rows[k].uri, rows[i].uri) {
+                if k < i { copy += 1 }
+                copies += 1
+            }
+        }
+    }
+    Pick { row: rows[i].clone(), copy, copies }
+}
+
+/// The place before row `at`, leaving out the rows in `but`, which are about to move themselves.
+priv fn place_at(rows: Vec<Row>, at: u64, but: Vec<u64>) -> Place {
+    let p = Place {}
+    let n = at
+    while n < rows.len() && but.contains(n) { n += 1 }
+    if n < rows.len() { p.next = .Some(pick_at(rows, n)) }
+    let b = std.num.min(at, rows.len())
+    while b > 0 && but.contains(b - 1) { b -= 1 }
+    if b > 0 { p.prev = .Some(pick_at(rows, b - 1)) }
+    p
+}
+
+priv fn find_pick(rows: Vec<Row>, p: Pick) -> Spot {
+    if !p.row.mark.is_empty() {
+        for i in 0..rows.len() { if rows[i].mark == p.row.mark { return .At(i) } }
+        // Rows we have just added have no mark yet, so only a list full of marks says that it is gone.
+        for r in rows { if r.mark.is_empty() && same_thing(r.uri, p.row.uri) { return .Unclear } }
+        return .Gone
+    }
+    let same = [i for i in 0..rows.len() if same_thing(rows[i].uri, p.row.uri)]
+    if same.is_empty() { return .Gone }
+    if p.row.added_ms > 0 {
+        let then = [i for i in same if rows[i].added_ms == p.row.added_ms]
+        if then.len() == 1 { return .At(then[0]) }
+        if then.is_empty() && p.copies > same.len() { return .Gone }
+    }
+    if same.len() == p.copies { return .At(same[p.copy]) }
+    .Unclear
+}
+
+/// The index a place means now.
+priv fn find_place(rows: Vec<Row>, p: Place) -> u64 {
+    if p.next is .Some(n) { if find_pick(rows, n) is .At(i) { return i } }
+    if p.next is .None { return rows.len() }
+    let .Some(b) = p.prev else { return 0 }
+    if find_pick(rows, b) is .At(i) { i + 1 } else { rows.len() }
+}
+
+/// `rows` with the plan done, `.None` when it can not be told which rows were meant.
+/// Picks that are gone already are left out: the wish is fulfilled or can not be any more.
+priv fn shape(rows: Vec<Row>, plan: Plan) -> Option<Shape> {
+    let out = Shape { rows: [], ops: [], based: false }
+    match plan {
+        .Add { rows: fresh, place } => {
+            if fresh.is_empty() { return .Some(out) }
+            let at = find_place(rows, place)
+            // At either end no index is needed, so nobody else's change can get in the way.
+            out.based = at != 0 && at < rows.len()
+            out.ops.push(add_op(fresh, at, rows.len()))
+            for i in 0..at { out.rows.push(rows[i].clone()) }
+            for r in fresh { out.rows.push(r.clone()) }
+            for i in at..rows.len() { out.rows.push(rows[i].clone()) }
+        },
+        .Remove { picks } => {
+            let which: Vec<u64> = []
+            for p in picks {
+                match find_pick(rows, p) {
+                    .At(i) => if !which.contains(i) { which.push(i) },
+                    .Gone => {},
+                    .Unclear => return .None,
+                }
+            }
+            which.sort()
+            // From the end on, so that no removal moves the next one's index.
+            for k in 0..which.len() { out.ops.push(remove_op(rows[which[which.len() - 1 - k]], which[which.len() - 1 - k])) }
+            out.based = true
+            for i in 0..rows.len() { if !which.contains(i) { out.rows.push(rows[i].clone()) } }
+        },
+        .Move { picks, place, block } => {
+            let which: Vec<u64> = []
+            for p in picks {
+                match find_pick(rows, p) {
+                    .At(i) => if !which.contains(i) { which.push(i) },
+                    .Gone => {},
+                    .Unclear => return .None,
+                }
+            }
+            if which.is_empty() { return .Some(Shape { rows: rows.clone(), ops: [], based: false }) }
+            let moved = [rows[i].clone() for i in which]
+            let rest = [rows[i].clone() for i in 0..rows.len() if !which.contains(i)]
+            let at = find_place(rest, place)
+            for i in 0..at { out.rows.push(rest[i].clone()) }
+            for r in moved { out.rows.push(r.clone()) }
+            for i in at..rest.len() { out.rows.push(rest[i].clone()) }
+            let same = true
+            for i in 0..rows.len() { if out.rows[i].uri != rows[i].uri || out.rows[i].mark != rows[i].mark { same = false } }
+            if same { return .Some(Shape { rows: rows.clone(), ops: [], based: false }) }
+            let marked = at == 0 || at == rest.len() || !rest[at].mark.is_empty()
+            for r in moved { if r.mark.is_empty() { marked = false } }
+            let together = true
+            for i in 0..which.len() { if which[i] != which[0] + i { together = false } }
+            if block && together {
+                // Both places are counted in the list as it is before.
+                let w = proto.Writer.new()
+                w.present_int32(1, which[0].to_i32())
+                w.present_int32(2, which.len().to_i32())
+                w.present_int32(3, (if at <= which[0] { at } else { at + which.len() }).to_i32())
+                out.ops.push(op_message(4, w.view_of()))
+                out.based = true
+            } else if marked {
+                out.ops.push(move_op(moved, if at < rest.len() && at > 0 { .Some(rest[at].clone()) } else { .None }, at == 0))
+            } else {
+                // Without marks: taken out and put in again in one breath, with their days and people.
+                let down = which.clone()
+                down.sort()
+                down.reverse()
+                for i in down { out.ops.push(remove_op(rows[i], i)) }
+                out.ops.push(add_op(moved, at, rest.len()))
+                out.based = true
+            }
+        },
+        .Retitle { group, name, spare } => {
+            out.rows = rows.clone()
+            let i = rows.find_index({ r => r.uri.starts_with("spotify:start-group:") && group_of(r.uri) == group }) ?? return .None
+            out.rows[i].uri = group_start(group, name)
+            // As the web player does it: a passing folder keeps the list whole while the real one is replaced.
+            let old = "spotify:start-group:$group"
+            let passing = "spotify:start-group:$spare"
+            out.ops.push(add_before_op(group_start(spare, name), old, rows[i].added_ms))
+            out.ops.push(remove_key_op(old))
+            out.ops.push(add_before_op(group_start(group, name), passing, rows[i].added_ms))
+            out.ops.push(remove_key_op(passing))
+        },
+        .Words { name, about } => {
+            out.rows = rows.clone()
+            out.counted = false
+            out.ops.push(words_op(name, about))
+        },
+        .Show { pick, on } => {
+            let .At(i) = find_pick(rows, pick) else { return .None }
+            out.rows = rows.clone()
+            out.rows[i].public = on
+            // UpdateItemAttributes
+            let values = proto.Writer.new()
+            values.present_bool(10, on)
+            let state = proto.Writer.new()
+            state.message(1, values.view_of())
+            let update = proto.Writer.new()
+            update.present_int32(1, i.to_i32())
+            update.message(2, state.view_of())
+            out.ops.push(op_message(5, update.view_of()))
+            out.based = true
+        },
+    }
+    .Some(out)
+}
+
+/// Whether `rows`, read after an answer that did not come, show that the plan was done. `before` is the list before.
+priv fn is_done(before: Vec<Row>, rows: Vec<Row>, plan: Plan) -> bool {
+    match plan {
+        .Add { rows: fresh, .. } => {
+            for r in fresh {
+                let exact = false
+                let had: u64 = 0
+                let has: u64 = 0
+                let ours: u64 = 0
+                for b in before { if same_thing(b.uri, r.uri) { had += 1 } }
+                for f in fresh { if same_thing(f.uri, r.uri) { ours += 1 } }
+                for n in rows {
+                    if same_thing(n.uri, r.uri) {
+                        has += 1
+                        if n.added_ms == r.added_ms { exact = true }
+                    }
+                }
+                if !exact && has < had + ours { return false }
+            }
+            true
+        },
+        .Remove { picks } => {
+            for p in picks {
+                if p.row.mark.is_empty() {
+                    let ours: u64 = 0
+                    let has: u64 = 0
+                    let had: u64 = 0
+                    for q in picks { if same_thing(q.row.uri, p.row.uri) { ours += 1 } }
+                    for n in rows { if same_thing(n.uri, p.row.uri) { has += 1 } }
+                    for b in before { if same_thing(b.uri, p.row.uri) { had += 1 } }
+                    if has + ours > had { return false }
+                } else if !(find_pick(rows, p) is .Gone) { return false }
+            }
+            true
+        },
+        // Doing these twice changes nothing, so it does not matter.
+        .Move { .. } | .Words { .. } | .Show { .. } | .Retitle { .. } => false,
+    }
+}
+
+// ---- playlist4's messages
+
+priv fn op_message(kind: u32, body: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_uint32(1, kind)
+    w.message(proto.FieldNumber(kind), body)
+    w.finish()
+}
+
+/// An Item with the day it was added and by whom, or with its mark.
+priv fn item_message(r: Row, marked: bool) -> Vec<u8> {
+    let a = proto.Writer.new()
+    if marked {
+        a.present_bytes(12, std.enc.hex_decode_vec(r.mark) ?? [])
+    } else {
+        if !r.added_by.is_empty() { a.present_string(1, r.added_by) }
+        if r.added_ms > 0 { a.present_int64(2, r.added_ms) }
+        if r.public { a.present_bool(10, true) }
+    }
+    let w = proto.Writer.new()
+    w.present_string(1, r.uri)
+    if a.len() > 0 { w.message(2, a.view_of()) }
+    w.finish()
+}
+
+priv fn add_op(rows: Vec<Row>, at: u64, len: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if at > 0 && at < len { w.present_int32(1, at.to_i32()) }
+    for r in rows { w.message(2, item_message(r, false)) }
+    if at > 0 && at >= len { w.present_bool(4, true) }
+    if at == 0 { w.present_bool(5, true) }
+    op_message(2, w.view_of())
+}
+
+/// One row by its index. Its name goes along, so that Spotify can refuse a row that holds something else.
+priv fn remove_op(r: Row, at: u64) -> Vec<u8> {
+    let item = proto.Writer.new()
+    item.present_string(1, r.uri)
+    let w = proto.Writer.new()
+    w.present_int32(1, at.to_i32())
+    w.present_int32(2, 1)
+    w.message(3, item.view_of())
+    op_message(3, w.view_of())
+}
+
+/// Rows by their marks, before a row by its mark or at an end.
+priv fn move_op(rows: Vec<Row>, before: Option<Row>, first: bool) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for r in rows { w.message(4, item_message(r, true)) }
+    if before is .Some(b) { w.message(5, item_message(b, true)) } else if first { w.present_bool(7, true) } else { w.present_bool(8, true) }
+    op_message(4, w.view_of())
+}
+
+/// A row before the one of that address.
+priv fn add_before_op(uri: str, before: str, day: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.message(2, item_message(Row { uri: uri.clone(), added_ms: day }, false))
+    w.message(6, item_message(Row { uri: before.clone() }, false))
+    op_message(2, w.view_of())
+}
+
+/// Every row of that address: only for the marks of folders, of which there is one each.
+priv fn remove_key_op(uri: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.message(3, item_message(Row { uri: uri.clone() }, false))
+    w.present_bool(7, true)
+    op_message(3, w.view_of())
+}
+
+/// A new name or new words; empty words are taken away.
+priv fn words_op(name: Option<str>, about: Option<str>) -> Vec<u8> {
+    let values = proto.Writer.new()
+    if name is .Some(n) { values.present_string(1, n) }
+    let none = false
+    if about is .Some(t) { if t.is_empty() { none = true } else { values.present_string(2, t) } }
+    let state = proto.Writer.new()
+    state.message(1, values.view_of())
+    if none { state.present_int32(2, 2) } // LIST_DESCRIPTION
+    let update = proto.Writer.new()
+    update.message(1, state.view_of())
+    op_message(6, update.view_of())
+}
+
+/// A Delta: the operations, who and when.
+priv fn delta_message(ops: Vec<Vec<u8>>, user: str, now_ms: i64) -> Vec<u8> {
+    let info = proto.Writer.new()
+    info.present_string(1, user)
+    info.present_int64(2, now_ms)
+    let w = proto.Writer.new()
+    for o in ops { w.message(2, o) }
+    w.message(4, info.view_of())
+    w.finish()
+}
+
+/// An OpList, what a new list begins with. Sent as a Delta it makes a list without a name.
+priv fn first_ops_message(ops: Vec<Vec<u8>>) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for o in ops { w.message(1, o) }
+    w.finish()
+}
+
+/// ListChanges, for the state `revision` if one is given.
+priv fn changes_message(revision: [u8], ops: Vec<Vec<u8>>, user: str, now_ms: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if !revision.is_empty() { w.present_bytes(1, revision) }
+    w.message(2, delta_message(ops, user, now_ms))
+    w.finish()
+}

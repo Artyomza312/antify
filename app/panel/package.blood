@@ -1,0 +1,18 @@
+/// `bloodify.panel`: Bloodify's window as WebAssembly. The page is its macOS: what `ui.WindowHost` asks, the plugin's `host.ts`
+/// answers. What it knows and wants goes through an engine (`app/engine`) in the words of `app/wire`.
+Package {
+    name: "bloodify.panel"
+    caps: []
+    deps: [
+        Dep { name: "bloodify", allow_ffi: true }
+        Dep { name: "bloodify.wire" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "visuals" }
+        Dep { name: "shader", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["bp_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

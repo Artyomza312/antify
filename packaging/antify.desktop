@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Antify
+Comment=Light Linux music player with AI agent chat, equalizer and visualizers
+Exec=antify
+Icon=antify
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+StartupWMClass=antify
+MimeType=x-scheme-handler/spotify;

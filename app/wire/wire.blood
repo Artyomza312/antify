@@ -1,0 +1,138 @@
+/// The words between the engine and a page. Each has a `State`; the library is kept alike by telling both the same news and
+/// the same changes, what plays by telling what changed in it. A message is one of these enums, packed by `bind`.
+namespace bloodify.wire
+
+/// Goes up with every change of what is packed here, also of `bloodify.News` and `bloodify.Ask`.
+pub const VERSION: u32 = 4
+/// The largest message: a list of 30,000 songs is about 7 MB.
+pub const MOST: u64 = 64_000_000
+
+/// A song and its number in the engine's table. Each is told once on a line; from then on its number is enough.
+@derive(bind.Pack)
+pub struct Named { pub n: u32, pub song: bloodify.Song }
+
+/// What takes a row of things to another that is mostly the same: so many stay at the front and at the end, `mid` between.
+@derive(bind.Pack)
+pub struct CutEntries { pub head: u64, pub tail: u64, pub mid: Vec<bloodify.Entry> }
+@derive(bind.Pack)
+pub struct CutSongs { pub head: u64, pub tail: u64, pub mid: Vec<u32> }
+
+/// The queue and which song of it is in the player, against how it was: `was` and `is` name the two. 0 is an empty one.
+@derive(bind.Pack)
+pub struct LineTold {
+    pub was: u64
+    pub is: u64
+    pub names: Vec<Named>
+    pub playing: u64
+    pub ready: Option<(u64, u64)>
+    pub song: Option<u32>
+    pub now: Option<bloodify.Entry>
+    pub mine: CutEntries
+    pub rest: CutEntries
+    pub past: CutEntries
+    pub context: CutSongs
+    pub from: str
+    pub from_name: str
+    pub shuffle: bool
+    pub repeat: bloodify.Repeat
+    pub key: u64
+    pub seed: u64
+}
+
+/// How it runs. It counts only for the playing it speaks of.
+@derive(Eq, bind.Pack)
+pub struct Going { pub playing: u64, pub on: bool, pub loading: bool, pub trouble: str, pub at_ms: u64 }
+
+@derive(Eq, bind.Pack)
+pub struct Loud { pub volume: f32, pub muted: bool }
+
+@derive(Eq, bind.Pack)
+pub struct Tone { pub on: bool, pub preset: u64, pub preamp: f64, pub bands: Vec<f64> }
+
+/// What changed in what plays; what didn't is left out.
+@derive(bind.Pack)
+pub struct Told {
+    pub line: Option<LineTold> = .None
+    pub going: Option<Going> = .None
+    pub loud: Option<Loud> = .None
+    pub tone: Option<Tone> = .None
+}
+pub fn Told.is_empty(t: Told) -> bool { (t.line is .None) && (t.going is .None) && (t.loud is .None) && (t.tone is .None) }
+
+/// What the player has to do; loudness and tone follow from what is told.
+@derive(bind.Pack)
+pub enum Do { Play { ticket: u64, uri: str, from_ms: u64 }, Ready { ticket: u64, uri: str }, NoNext, Pause, Resume, Seek(u64), Stop }
+
+@derive(bind.Pack)
+pub enum FromPage {
+    /// The first word. One that is no page is the program that minds the engine.
+    Hello { version: u32, page: bool }
+    /// Whether anybody sees it.
+    Shows(bool)
+    /// `has` says that the list asked for is here already: only a newer one is wanted.
+    Ask { ask: bloodify.Ask, has: bool }
+    /// A change of the library that shows here already; `of` is the one it takes back.
+    Change { ticket: u64, of: Option<u64>, edit: bloodify.Edit, songs: Vec<str>, names: Vec<Named> }
+    Play { told: Told, orders: Vec<Do> }
+    /// A song may be wanted soon.
+    Warm(str)
+    /// The page's own things, to be found again: a `bloodify.Saved` without a queue.
+    Keep(str)
+    Picture(str)
+    /// One of Apple's signs as a mask, the way the app draws it. `size` in sixteenths of a point, `scale` in thousandths.
+    Sign { name: str, size: u32, weight: u32, w: u32, h: u32, scale: u32 }
+    /// The visualizer shows: the page wants what sounds, and the person's own visuals.
+    Listen(bool)
+    ChooseFolder
+    Reveal(str)
+}
+
+@derive(bind.Pack)
+pub enum FromEngine {
+    /// `id` makes this page's tickets its own.
+    Hello { version: u32, id: u64, kept: str, guest: bool, asking: bool, no_entry: str, offline: bool, folders: Vec<str> }
+    /// `numbers` are the engine's own of the songs in it, in their order.
+    News { news: bloodify.News, numbers: Vec<u32> }
+    /// Another page changed the library.
+    Change { ticket: u64, edit: bloodify.Edit, names: Vec<Named> }
+    Play(Told)
+    /// Where the song is. `seen` counts what this page said of playing and is in it.
+    Place { ticket: u64, ms: u64, on: bool, seen: u64 }
+    Folders(Vec<str>)
+    /// Sound that was written to the speaker, a little of it not heard yet: 16 bits with silence at 32768, stereo, its first frame at `from`. `heard` is
+    /// the frame that sounds as this is said; `turn` changes when they are counted anew.
+    Sound { turn: u64, from: u64, heard: u64, on: bool, samples: Vec<u8> }
+    /// The person's own visuals: a name and the text of each.
+    Own(Vec<(str, str)>)
+    Say { text: str, grave: bool }
+    /// A picture as it was fetched, empty when there is none.
+    Picture { url: str, bytes: Vec<u8> }
+    Sign { name: str, size: u32, weight: u32, w: u32, h: u32, scale: u32, mask: Vec<u8> }
+}
+
+pub fn packed_page(m: FromPage) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    m.pack(mut out)
+    Vec { items: out }
+}
+pub fn packed_engine(m: FromEngine) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    m.pack(mut out)
+    Vec { items: out }
+}
+pub fn read_page(b: [u8]) -> Option<FromPage> {
+    try {
+        let r = bind.reader_with_limit(b, MOST)?
+        let m: FromPage = bind.Pack.unpack(b, mut r)?
+        bind.finished(b, r)?
+        .Some(m)
+    } catch { std.Malformed => .None, bind.TooLarge => .None }
+}
+pub fn read_engine(b: [u8]) -> Option<FromEngine> {
+    try {
+        let r = bind.reader_with_limit(b, MOST)?
+        let m: FromEngine = bind.Pack.unpack(b, mut r)?
+        bind.finished(b, r)?
+        .Some(m)
+    } catch { std.Malformed => .None, bind.TooLarge => .None }
+}

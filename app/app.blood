@@ -1,0 +1,238 @@
+namespace app
+
+priv const HELP: str = """
+    music: a song from Spotify, out loud. Needs Spotify Premium.
+
+      music login                       sign in on Spotify's own page in your browser, once
+      music search WORDS..              find songs
+      music play SONG                   play a link; Enter pauses and plays on, Ctrl-C ends
+             [--volume 0.3] [--eq bass] [--from SECONDS]
+      music lyrics | track | get | liked | playlists | playlist | status | logout
+                                        as `spot --help` tells; -v after a command tells every step
+    """
+
+priv struct Refused { why: str }
+
+/// How a song is played.
+struct Wish {
+    link: str = ""
+    volume: f64 = 0.3
+    preset: sound.Preset = .Flat
+    from: f64 = 0.0
+}
+
+fn wish_of(args: Vec<str>) -> Wish fails { Refused } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-v" || a == "--verbose" { continue }
+        if !a.starts_with("-") {
+            if !w.link.is_empty() { fail Refused { why: "`play` takes one song" } }
+            w.link = a
+            continue
+        }
+        if i == args.len() { fail Refused { why: "$a needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--volume" => w.volume = number(a, v)?
+            "--from" => w.from = number(a, v)?
+            "--eq" => {
+                let .Some(p) = sound.Preset.named(v) else { fail Refused { why: "no preset is called $v" } }
+                w.preset = p
+            }
+            _ => fail Refused { why: "there is no option $a" }
+        }
+    }
+    if w.link.is_empty() { fail Refused { why: "`play` needs a song's link" } }
+    if !(w.volume >= 0.0 && w.volume <= 1.0) { fail Refused { why: "the volume goes from 0 to 1" } }
+    if !(w.from >= 0.0 && w.from < 86400.0) { fail Refused { why: "--from is a second of the song" } }
+    w
+}
+
+priv fn number(name: str, text: str) -> f64 fails { Refused } {
+    try { std.num.parse_f64(text)? } catch { _ => fail Refused { why: "$name needs a number" } }
+}
+
+/// Spotify's bytes on their way to the speaker.
+struct Feed {
+    decoder: vorbis.Decoder
+    eq: sound.Eq
+    piece: Vec<u8>
+    block: Vec<f32> = []
+    /// Samples of `block` the speaker took.
+    sent: u64 = 0
+    /// Frames it took in all.
+    written: u64 = 0
+    ended: bool = false
+}
+
+fn Feed.new(preset: sound.Preset, from: u64) -> Feed {
+    let eq = sound.Eq.new()
+    eq.set_preset(preset)
+    eq.settle()
+    let decoder = vorbis.Decoder.new()
+    if from > 0 { decoder.skip_to(from) }
+    Feed { decoder, eq, piece: Vec.filled(16_384, 0) }
+}
+
+/// Fills the speaker as far as it goes and the bytes that are here reach.
+fn Feed.fill(mut d: Feed, mut song: librespot.Song, s: sound.Speaker)
+    needs { sound.Mac, librespot.Web, librespot.Disk, librespot.Journal, std.sys.Clock } fails { Refused, librespot.Error } {
+    while !d.ended {
+        if d.sent < d.block.len() {
+            let took = s.write(d.block[d.sent..d.block.len()])
+            d.sent += took * 2
+            d.written += took
+            if d.sent < d.block.len() { return }
+        }
+        d.block.clear()
+        d.sent = 0
+        let step = try { d.decoder.next(mut d.block)? } catch { _ => fail Refused { why: "this is no song that can be played" } }
+        match step {
+            .Started => {
+                let .Some(info) = d.decoder.info() else { continue }
+                if info.rate != 44_100u32 || info.channels != 2 { fail Refused { why: "only 44.1 kHz stereo is played so far" } }
+            }
+            .Frames(_) => d.eq.process(mut d.block.items.slice_mut(0, d.block.len()))
+            .NeedMore => match song.read(mut d.piece)? {
+                .Bytes(n) => d.decoder.feed(d.piece[0..n])
+                .Waiting => return
+                .End => d.decoder.finish()
+            }
+            .End => {
+                d.ended = true
+                s.finish()
+            }
+        }
+    }
+}
+
+/// The lines typed while it plays.
+struct Keys {
+    poll: std.sys.Poller
+    closed: bool = false
+}
+
+fn Keys.open() -> Keys needs { std.sys.Poll } fails { std.sys.IoError } {
+    let keys = Keys { poll: std.sys.Poll.open()? }
+    try { std.sys.Poll.register(mut keys.poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch {
+        std.sys.IoError { .. } => keys.closed = true
+    }
+    keys
+}
+
+fn Keys.close(mut k: Keys) needs { std.sys.Poll } { std.sys.Poll.close(mut k.poll) ?? {} }
+
+/// Whether Enter was typed since it was last asked; it doesn't wait.
+fn Keys.pressed(mut k: Keys) -> bool needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    if k.closed { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut k.poll, mut events, .Some(0))? == 0 { return false }
+    let typed = std.bytes.Bytes.new()
+    k.closed = std.sys.Stdio.read_in(mut typed)? == 0
+    !k.closed
+}
+
+/// `3:07`
+fn clock(seconds: u64) -> str {
+    let gap = if seconds % 60 < 10 { "0" } else { "" }
+    "${seconds / 60}:$gap${seconds % 60}"
+}
+
+pub fn play(w: Wish, move config: librespot.Config)
+    needs { librespot.World, sound.Mac, std.sys.Poll, std.sys.Stdio } fails { Refused, std.sys.IoError, librespot.Error } {
+    let uri = librespot.Uri.parse(w.link)?
+    let session = librespot.Session.open(move config)?
+    let song = try { session.song(uri)? } catch { e => {
+        session.close()
+        fail e
+    } }
+    // An open song needs no session.
+    session.close()
+    defer song.close()
+    let total = clock(song.track.ms / 1000)
+    std.sys.Stdio.write_out("${song.track.artist_line()} - ${song.track.name} (${song.track.album}), ${song.kbits} kbit/s\n")?
+    let s = try { sound.Speaker.open(sound.ROOM)? } catch { e => fail Refused { why: "$e" } }
+    defer s.close()
+    s.volume(w.volume)
+    let from = (w.from * 44_100.0).to_u64()
+    let feed = Feed.new(w.preset, from)
+    let keys = Keys.open()?
+    defer keys.close()
+    let started = false
+    let told = false
+    let shown: u64 = std.u64.MAX
+    loop {
+        feed.fill(mut song, s)?
+        // Not before there is something to hear: a song from its middle is decoded up to there first.
+        if !started && (feed.written > 4_410 || feed.ended) {
+            s.resume()
+            started = true
+        }
+        let now = s.state()
+        if now.error != 0 { fail Refused { why: "macOS wouldn't start the output (error ${now.error})" } }
+        if now.unplugged && !told {
+            told = true
+            std.sys.Stdio.write_out("\rpaused: the headphones are gone. Enter plays on, Ctrl-C ends.\n")?
+        }
+        if started && keys.pressed()? {
+            if now.playing { s.pause() } else {
+                told = false
+                s.resume()
+            }
+            std.sys.Stdio.write_out(if now.playing { "paused\n" } else { "playing\n" })?
+        }
+        if keys.closed && now.unplugged { fail Refused { why: "nobody is there to press Enter" } }
+        let at = (from + now.heard) / 44_100
+        if started && at != shown {
+            shown = at
+            std.sys.Stdio.write_out("\r${clock(at)} / $total ")?
+        }
+        if feed.ended && now.heard >= feed.written { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let end = s.state()
+    let dry = if end.underruns > 0 { ", ran dry ${end.underruns} times (${end.missing} frames)" } else { "" }
+    std.sys.Stdio.write_out("\nplayed ${feed.written} frames$dry\n")?
+}
+
+/// One command; its exit status. `config` and the layers around are what a test changes.
+pub fn run(args: Vec<str>, move config: librespot.Config) -> u8
+    needs { librespot.World, sound.Mac, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Poll } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        std.sys.Stdio.write_out(HELP) ?? {}
+        return 0
+    }
+    if args[0] != "play" { return librespot.spot.run(args, move config) }
+    let why = try {
+        play(wish_of(args.slice(1, args.len()))?, move config)?
+        return 0
+    } catch {
+        Refused { why } => why
+        std.sys.IoError { path, kind } => "$path ${kind.message()}"
+        e => e.message()
+    }
+    std.sys.Stdio.eprintln("music: $why")
+    1
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    let loud = args.contains("-v") || args.contains("--verbose")
+    provide { std.sys.Host, sound.Mac, librespot.MacCalls, librespot.Web.Mac, librespot.Disk.None, librespot.Vault.Mac("Blood music", false), librespot.Journal.Stderr(loud) } {
+        run(args, librespot.Config {})
+    }
+}
+
+test "what is asked of play" {
+    let w = wish_of(["https://open.spotify.com/track/x", "--volume", "0.2", "--from", "12.5", "--eq", "bass"])?
+    assert w.volume == 0.2 && w.from == 12.5 && w.link.ends_with("/x")
+    for bad in ["a b", "a --volume", "--eq nothing", "a --loud 1", "--volume 0.1"] {
+        assert (try { wish_of(bad.split(" "))? }) is .Err(_)
+    }
+    assert (try { wish_of(["a", "--volume", "2"])? }) is .Err(_)
+    assert clock(187) == "3:07"
+}

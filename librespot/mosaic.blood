@@ -1,0 +1,66 @@
+/// Pictures for playlists that have none: like Spotify's own programs, from the covers of their first albums.
+namespace librespot
+
+/// For each of `lists`, in their order, the addresses of 300-pixel album covers: four for a picture of two by two, one
+/// when its songs come from fewer albums, none when nothing is known. Ask for a few lists at a time, when they come into
+/// sight. What was found is kept until the list changes, so asking again costs nothing.
+pub fn Session.album_covers(mut s: Session, lists: Vec<Shelf>) -> Vec<Vec<str>> needs { World } fails { Error } {
+    // Most show four albums within a few songs; only the rest is looked at further.
+    for depth in [12u64, 100] {
+        let open: Vec<Shelf> = []
+        for l in lists {
+            let known = if s.mosaics.get_view(l.uri) is .Some(m) { m.0 == l.revision && (m.1.len() == 4 || depth == 12) } else { false }
+            if !known && (depth == 12 || l.length > 12) { open.push(l.clone()) }
+        }
+        if open.is_empty() { continue }
+        let firsts = first_songs(mut s, [l.uri for l in open], depth)
+        let all: Vec<Uri> = []
+        for f in firsts { for u in f { all.push(u) } }
+        let found = s.tracks(all)?
+        let at: u64 = 0
+        for i in 0..open.len() {
+            let covers: Vec<str> = []
+            for _ in firsts[i] {
+                if found[at] is .Some(t) {
+                    let c = middle_cover(t.covers)
+                    if !c.is_empty() && covers.len() < 4 && !covers.contains(c) { covers.push(c) }
+                }
+                at += 1
+            }
+            if covers.len() < 4 && (depth == 100 || open[i].length <= 12) { covers.truncate(1) }
+            s.mosaics.insert(open[i].uri, (open[i].revision.clone(), covers))
+        }
+    }
+    [if s.mosaics.get_view(l.uri) is .Some(m) { m.1.clone() } else { [] } for l in lists]
+}
+
+/// The address of one picture made by Spotify of four covers from `album_covers`; "" when there are not four.
+pub fn mosaic_address(four: Vec<str>) -> str {
+    if four.len() != 4 { return "" }
+    let ids = ""
+    for c in four {
+        let id = c.strip_prefix("https://i.scdn.co/image/") ?? return ""
+        ids = "$ids$id"
+    }
+    "https://mosaic.scdn.co/300/$ids"
+}
+
+/// The songs among the first `count` rows of each list; none for a list that can not be read.
+priv fn first_songs(mut s: Session, uris: Vec<Uri>, count: u64) -> Vec<Vec<Uri>> needs { World } {
+    let all: Result<Vec<Vec<u8>>, Error> = try ask_many(mut s, [list_ask(u, 0, count) for u in uris])
+    let out: Vec<Vec<Uri>> = []
+    for i in 0..uris.len() {
+        // One that is gone must not hide the others.
+        out.push(try { playable((if all is .Ok(b) { read_list(uris[i], b[i])? } else { s.playlist(uris[i], 0, count)? }).rows) } catch { e => {
+            Journal.note("no cover for a playlist: ${e.message()}")
+            []
+        } })
+    }
+    out
+}
+
+/// The cover nearest above 300 pixels, else the largest.
+priv fn middle_cover(covers: Vec<Cover>) -> str {
+    for c in covers { if c.width >= 300 { return c.url.clone() } }
+    if covers.is_empty() { "" } else { covers[covers.len() - 1].url.clone() }
+}

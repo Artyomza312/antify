@@ -1,0 +1,65 @@
+/// A list from a certain row, for which Soloist itself has no words: our own session tells it, as any Spotify app would.
+/// Whether it listened shows only in what plays then. If it did not, the songs are sent as a plain list, and if that does
+/// not go either, the one song is played by Soloist's own word.
+namespace soloist
+
+/// Where to begin: `songs[index]`, which is `song`, of the list with the address `list`; "" for a list without one.
+@derive(Eq)
+pub struct Row { pub list: str = "", pub songs: Vec<str>, pub index: u64 = 0, pub at_ms: u64 = 0 }
+
+/// A row that was asked for, and the song before it.
+priv struct Wait { row: Row, was: str, until: u64 }
+
+priv const PATIENCE_S: u64 = 4
+
+pub fn Row.song(r: Row) -> str { if r.index < r.songs.len() { r.songs[r.index].clone() } else { "" } }
+
+/// Call it on Soloist's thread, when it is `Ready`, together with `play_from` on the thread that has the session.
+pub fn Soloist.expect(mut s: Soloist, row: Row) needs { World } {
+    log(s, "row ${row.index} of ${row.songs.len()} in ${kind_of(playable(row.list))} is asked for")
+    s.quiet_since = std.sys.Clock.now()
+    s.wait = .Some(Wait { row: row.clone(), was: s.now.uri.clone(), until: std.sys.Clock.now() + PATIENCE_S * SECOND })
+}
+
+/// Tells Soloist, by our session, to play from there. `device` is `Soloist.device`. When it fails: `Soloist.missed`. The
+/// session must listen for changes, or Spotify does not know who speaks.
+pub fn play_from(mut session: librespot.Session, device: str, row: Row) needs { librespot.World } fails { librespot.Error } {
+    // Spotify takes 500 songs without a list.
+    let some = if row.list.is_empty() { row.songs.slice(std.num.min(row.index, row.songs.len()), std.num.min(row.index + 500, row.songs.len())) } else { [] }
+    session.tell_device(device, .Play { context: playable(row.list), songs: some, song: row.song(), index: if row.list.is_empty() { 0 } else { row.index }, at_ms: row.at_ms })?
+}
+
+/// `play_from` failed, for this reason: goes on to the next way at once.
+pub fn Soloist.missed(mut s: Soloist, why: str) needs { World } {
+    let .Some(w) = std.mem.replace(mut s.wait, .None) else { return }
+    log(s, "the row did not start: $why")
+    let song = w.row.song()
+    if song.is_empty() { s.events.push(.Refused("This list could not be started")) } else if !w.row.list.is_empty() {
+        let plain = w.row.clone()
+        plain.list = ""
+        s.events.push(.Missed(plain))
+    } else {
+        log(s, "the song by itself")
+        s.play(song)
+        if w.row.at_ms > 0 { s.seek(w.row.at_ms) }
+        s.events.push(.Refused("Only this song could be started, not the list after it"))
+    }
+}
+
+/// Looks whether the row that was asked for plays.
+priv fn look(mut s: Soloist) needs { World } {
+    let .Some(w) = s.wait else { return }
+    let (now, first) = (s.now.uri.clone(), if w.row.songs.is_empty() { "" } else { w.row.songs[0].clone() })
+    let plays = s.now.status is .Playing | .Buffering && s.now.active
+    // Spotify may put another edition in the place of a song, so any new one counts but the top of the list.
+    if plays && (now == w.row.song() || (now != w.was && now != first)) {
+        log(s, "the row plays${if now == w.row.song() { "" } else { ", under another address" }}")
+        s.wait = .None
+    } else if std.sys.Clock.now() > w.until {
+        s.missed(if !plays { "nothing plays" } else if now == w.was { "the old song goes on" } else { "the list began at its top" })
+    }
+}
+
+/// Soloist knows Liked Songs only by the address of the playlist that Spotify makes of them.
+priv const LIKED_LIST: str = "spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ"
+priv fn playable(uri: str) -> str { if uri == librespot.LIKED_SONGS || uri.ends_with(":collection") { LIKED_LIST.clone() } else { uri.clone() } }

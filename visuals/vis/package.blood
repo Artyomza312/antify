@@ -1,0 +1,12 @@
+/// `vis`: the command line for visuals.
+Package {
+    name: "visuals.vis"
+    entry: "visuals.vis.main"
+    deps: [
+        Dep { name: "visuals" }
+        Dep { name: "visuals.metal", allow_ffi: true }
+        Dep { name: "shader", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    caps: [.Fs, .Process, .Env, .Stdio, .Net, .Clock]
+}

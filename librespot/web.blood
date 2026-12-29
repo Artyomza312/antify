@@ -1,0 +1,33 @@
+/// Small helps on top of `Web`.
+namespace librespot
+
+/// How librespot calls itself; Spotify's servers look at it.
+pub const USER_AGENT: str = "Spotify/124200290 OSX/0 (librespot-87687cb)"
+
+pub struct Response { pub status: u32, pub body: Vec<u8>, pub retry_after: u64 }
+
+/// Sends `r` and waits for the whole answer, whatever its status. No answer at all is an `Error.Network`.
+pub fn fetch(r: Request, doing: str) -> Response needs { Web, Journal } fails { Error } {
+    let h = Web.start(r)
+    if h == 0 { fail .Garbled { doing: doing.clone(), why: "an address that can not be read" } }
+    fetch_end(h, "${r.method} ${plain_address(r.url)}", doing)?
+}
+
+/// The same for a request that is under way already. `what` is for the journal.
+priv fn fetch_end(h: u64, what: str, doing: str) -> Response needs { Web, Journal } fails { Error } {
+    defer Web.drop(h)
+    while Web.going(h) is .Running { Web.wait(h, 1000) }
+    let status = Web.status(h)
+    let body: Vec<u8> = []
+    Web.take(h, mut body, std.u64.MAX)
+    while Web.take(h, mut body, std.u64.MAX) > 0 {}
+    Journal.note("$what: ${if status == 0 { Web.why(h) } else { "HTTP $status, ${body.len()} bytes" }}")
+    if Web.going(h) is .Failed { fail .Network { doing: doing.clone(), why: Web.why(h) } }
+    Response { status, body, retry_after: std.num.parse_u64(Web.header(h, "Retry-After")) ?? 0 }
+}
+
+/// The address without its question part, which may hold a pass.
+pub fn plain_address(url: str) -> str {
+    let end = url.find("?") ?? url.len()
+    url[0..end]
+}

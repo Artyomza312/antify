@@ -1,0 +1,795 @@
+/// Colours, type and the small parts every screen is made of.
+namespace bloodify
+
+pub const TITLES: u8 = 16
+const REGULAR: u8 = 17
+const MEDIUM: u8 = 18
+const HALF: u8 = 19
+const BOLD: u8 = 20
+/// Digits of one width, for times.
+const DIGITS: u8 = 21
+
+/// The ways the window can be set: titles in Instrument Serif over macOS's type, the same over Geist, or one of the two alone.
+@derive(Copy, Eq)
+pub enum Type { Serif, SerifGeist, System, Geist }
+
+/// How large titles are in it, against the system's.
+pub fn Type.title_scale(t: Type) -> f32 { match t { .System => 0.8, .Geist => 0.84, _ => 1.06 } }
+
+/// Gives the window its type. `dir` holds the fonts that come with the app; they are under the Open Font License.
+pub fn set_type(mut sh: ui.Window, t: Type, dir: str) needs { ui.WindowHost } {
+    let system = ".AppleSystemUIFont"
+    for (face, weight, file) in [(REGULAR, 0u8, "regular"), (MEDIUM, 1, "medium"), (HALF, 2, "half"), (BOLD, 3, "bold"), (DIGITS, 0, "regular")] {
+        if !(t is .Geist | .SerifGeist) || !sh.font(face, "$dir/geist-$file.ttf", weight) { let _ = sh.font(face, system, weight) }
+    }
+    let _ = sh.font_features(DIGITS, "tnum")
+    let own = match t { .System => "", .Geist => "$dir/geist-title.ttf", _ => "$dir/serif-title.ttf" }
+    if own.is_empty() || !sh.font(TITLES, own, 3) { let _ = sh.font(TITLES, system, 3) }
+}
+
+fn ink(rgb: u32, a: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+/// White as thin as it looks: colours are blended as light, where a tenth of white is a third of the way up to it.
+fn white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a * a) }
+
+/// Nearly black, a little warm.
+const BACK: u32 = 0x0a0708
+const RAISED: u32 = 0x171213
+const TEXT: u32 = 0xf6f0f0
+const DIM: u32 = 0xb5aaac
+const FAINT: u32 = 0x8b7f81
+/// Blood: what is chosen, what plays, what is loved. Nothing else.
+const BLOOD: u32 = 0xe0122f
+const BRIGHT: u32 = 0xff3550
+
+/// What `draw` reads besides the state: pictures that have been loaded. Where the song is stands in the state alone: a click
+/// changes it and is drawn in the same breath.
+pub linear struct Look {
+    pub covers: Covers
+    /// What of the song's place macOS draws above this: 1 the line, 2 the clock.
+    pub apart: i32 = 0
+    /// The visual's picture; none while nothing is drawn.
+    pub visual: ui.ImageId
+    pub level: f32
+    pub title: f32
+    /// Pixels of the screen to a point, with the zoom.
+    pub k: f32 = 2.0
+    /// How far the page's picture has come out, and since when; 1 and 0 when nothing fades.
+    pub fade: f32 = 1.0
+    pub fade_since: u64 = 0
+    /// The same of an artist's wide picture.
+    pub wide: f32 = 1.0
+    pub wide_since: u64 = 0
+}
+fn Look.way(l: Look) -> Way { Way { still: false, k: l.k } }
+
+/// One of our own signs, drawn for exactly its pixels (`signs.blood`): "heart", "hollow", "play", "pause". The first time a
+/// moment passes until it is there. `dark` says that it lies on something dark.
+fn sign(mut v: ui.View<Msg>, look: Look, key: str, name: str, box: f32, size: f32, rgb: u32, dark: bool) {
+    let way = look.way()
+    let all = std.f32.round(box * look.k)
+    let px_ = std.f32.round(size * look.k)
+    // As even or as odd as its box, so that it stands in its middle on whole pixels.
+    if (all.to_u64() + px_.to_u64()) % 2 == 1 { px_ += 1.0 }
+    let id = look.covers.sign("sign:$name:$rgb:${if dark { "1" } else { "0" }}", px_.to_u32())
+    v.col(key, ui.Box { w: px(all / look.k), h: px(all / look.k), align: .Center, justify: .Center }) { v =>
+        v.decorative()
+        if !id.is_none() { v.image("i", ui.Size { w: px_ / look.k, h: px_ / look.k }, id) } else {
+            symbol(mut v, way, "f", match name { "heart" => "heart.fill", "hollow" => "heart", "pause" => "pause.fill", _ => "play.fill" }, box, size * 0.9, 2, ink(rgb))
+        }
+    }
+}
+
+/// The heart that likes a song, or takes it back.
+fn heart(mut v: ui.View<Msg>, look: Look, s: State, key: str, on: bool, box: f32, size: f32, move msg: Msg) {
+    let hot = !s.rolling && v.hover_within(v.scope_id().child(key))
+    let label: str = if on { "Unlike" } else { "Like" }
+    v.stack(key, ui.Box { w: px(box), h: px(box) }) { v =>
+        unseen(mut v, "b", label, ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.09)), pressed_bg: .Some(white(0.16)) }, msg)
+        sign(mut v, look, "i", if on { "heart" } else { "hollow" }, box, size, if on { if hot { BRIGHT } else { BLOOD } } else if hot { TEXT } else { DIM }, true)
+        v.decorative()
+    }
+    tip(mut v, label, hot)
+}
+
+/// Many numbers in one, for `memo`: a part of the window whose stamp is the same as in the frame before is not drawn anew.
+fn stamp(xs: Vec<u64>) -> u64 {
+    let out: u64 = 7
+    for x in xs { out = ui.stamp_mix(out, x) }
+    out
+}
+fn bits(x: f32) -> u64 { std.f32.to_bits(x).to_u64() }
+
+/// What any part of the window may depend on. Everything that is done or told counts in `stirs`; what is left out there is
+/// here, or drawn apart from the parts that are replayed.
+fn State.window_stamp(s: State, look: Look) -> Vec<u64> {
+    [if s.rolling { s.roll * 2 + 1 } else { 0 }, (s.today_ms / 3_600_000).to_u64(), bits(look.k), s.stirs, s.lib.rev, s.browse_rev, look.covers.rev, bits(look.fade), bits(look.wide), s.playing, if s.play.on { 1 } else { 0 }, if s.play.loading { 1 } else { 0 }, bits(s.w), bits(s.h)]
+}
+
+/// Whether parts of the window may be replayed: not while something is dragged, or a field is written in.
+fn State.replays(s: State) -> bool {
+    if s.side_find || s.filtering || s.grabbed != 0 || s.asking || (s.place is .Search | .Chat) { return false }
+    if s.drag is .Some(d) { !d.live } else { true }
+}
+
+fn px(n: f32) -> ui.Sizing { .Fixed { pt: n } }
+
+fn type_of(size: f32, face: u8, rgb: u32) -> ui.Style { ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(size, face) } }
+
+/// The room beside and above the text of a field `h` high. The toolkit makes the caret and what is chosen as high as what is
+/// left: as high as the letters with what hangs below them.
+fn in_field(x: f32, h: f32, size: f32) -> ui.Insets { ui.Insets.xy(x, std.f32.round((h - size * 1.25) * 0.5)) }
+
+/// Text on one line, cut with an ellipsis where it doesn't fit.
+fn line(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, st: ui.Style) {
+    let h = std.f32.ceil(st.font.size_pt * 1.42)
+    v.text_box(key, text, w, px(h), v.style(st))
+}
+
+/// A short label, or the key that does the same: always one line, as wide as it is, so that both stand on one baseline when
+/// they have the same size. (Text that hugs its measured width can break in two for a fraction of a point.)
+fn word(mut v: ui.View<Msg>, key: str, text: str, st: ui.Style) {
+    let w = wide(mut v, text, st)
+    line(mut v, key, text, px(w), st)
+}
+fn wide(mut v: ui.View<Msg>, text: str, st: ui.Style) -> f32 { std.f32.ceil(v.measure_text(text, st.font)) + 2.0 }
+
+/// What a sign needs to know of the window: whether the page rolls, and how many of the screen's pixels a point is.
+@derive(Copy)
+struct Way { still: bool, k: f32 }
+fn State.way(s: State) -> Way { Way { still: s.rolling, k: s.scale * s.zoom } }
+/// The nearest length that is a whole number of pixels. A sign is drawn once for its size; stretched by a part of a pixel
+/// it would be blurred.
+fn Way.snap(w: Way, x: f32) -> f32 { if w.k > 0.0 { std.f32.round(x * w.k) / w.k } else { x } }
+
+fn symbol(mut v: ui.View<Msg>, way: Way, key: str, name: str, box_: f32, size_: f32, weight: u8, color: ui.Color) {
+    let box = way.snap(box_)
+    let size = way.snap(size_)
+    if name == "queue" {
+        // What plays, in a frame, and two lines of what comes after it.
+        let w = way.snap(size * 1.12)
+        v.col(key, ui.Box { w: px(box), h: px(box), gap: way.snap(size * 0.2), align: .Center, justify: .Center }) { v =>
+            v.decorative()
+            v.rect("a", ui.Box { w: px(w), h: px(way.snap(size * 0.42)), style: v.style(ui.Style { radius: 2.5, border_w: 1.6, border: .Some(color) }) })
+            for k in ["b", "c"] { v.rect(k, ui.Box { w: px(w), h: px(1.6), style: v.style(ui.Style { corners: .Capsule, bg: .Some(color) }) }) }
+        }
+        return
+    }
+    if std.os.target() is .Linux {
+        // The Linux shell has no SF Symbols and bundled Geist lacks most icon glyphs; draw every
+        // icon as crisp vector shapes on a canvas so icons never render as tofu on any distro.
+        v.col(key, ui.Box { w: px(box), h: px(box), align: .Center, justify: .Center }) { v =>
+            v.decorative()
+            linux_icon(mut v, name, size, weight, color)
+        }
+        return
+    }
+    v.system_symbol(key, name, box, size, weight, ui.IconTint.Color { color })
+}
+
+priv fn ic_pt(s: f32, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * s, y * s) }
+priv fn ic_dot(mut c: ui.canvas.Ctx, s: f32, x: f32, y: f32, d: f32, color: ui.Color) {
+    c.line(ic_pt(s, x - 0.004, y), ic_pt(s, x + 0.004, y), ui.canvas.StrokeStyle { width: d, ink: color, caps: ui.CAP_ROUND })
+}
+priv fn ic_rect(mut c: ui.canvas.Ctx, s: f32, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ic_pt(s, x0, y0), ic_pt(s, x1, y0), st)
+    c.line(ic_pt(s, x1, y0), ic_pt(s, x1, y1), st)
+    c.line(ic_pt(s, x1, y1), ic_pt(s, x0, y1), st)
+    c.line(ic_pt(s, x0, y1), ic_pt(s, x0, y0), st)
+}
+priv fn ic_heart(mut c: ui.canvas.Ctx, s: f32, st: ui.canvas.StrokeStyle, filled: bool, color: ui.Color) {
+    if filled {
+        c.tri_solid(ic_pt(s, 0.14, 0.42), ic_pt(s, 0.86, 0.42), ic_pt(s, 0.50, 0.86), color, 0)
+        ic_dot(mut c, s, 0.32, 0.36, s * 0.38, color)
+        ic_dot(mut c, s, 0.68, 0.36, s * 0.38, color)
+    } else {
+        c.arc(ic_pt(s, 0.32, 0.36), s * 0.18, 2.75, 6.2831853, st)
+        c.arc(ic_pt(s, 0.68, 0.36), s * 0.18, 3.1415927, 6.67, st)
+        c.line(ic_pt(s, 0.15, 0.42), ic_pt(s, 0.50, 0.84), st)
+        c.line(ic_pt(s, 0.85, 0.42), ic_pt(s, 0.50, 0.84), st)
+    }
+}
+priv fn ic_speaker(mut c: ui.canvas.Ctx, s: f32, color: ui.Color) {
+    let body = ui.canvas.StrokeStyle { width: std.f32.max(1.2, s * 0.14), ink: color, caps: ui.CAP_ROUND }
+    c.line(ic_pt(s, 0.19, 0.40), ic_pt(s, 0.19, 0.60), body)
+    c.line(ic_pt(s, 0.19, 0.50), ic_pt(s, 0.34, 0.50), body)
+    c.tri_solid(ic_pt(s, 0.25, 0.50), ic_pt(s, 0.48, 0.23), ic_pt(s, 0.48, 0.77), color, 0)
+}
+priv fn ic_plus(mut c: ui.canvas.Ctx, s: f32, cx: f32, cy: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ic_pt(s, cx - r, cy), ic_pt(s, cx + r, cy), st)
+    c.line(ic_pt(s, cx, cy - r), ic_pt(s, cx, cy + r), st)
+}
+priv fn ic_folder(mut c: ui.canvas.Ctx, s: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ic_pt(s, 0.14, 0.28), ic_pt(s, 0.38, 0.28), st)
+    c.line(ic_pt(s, 0.38, 0.28), ic_pt(s, 0.46, 0.36), st)
+    c.line(ic_pt(s, 0.46, 0.36), ic_pt(s, 0.86, 0.36), st)
+    c.line(ic_pt(s, 0.86, 0.36), ic_pt(s, 0.86, 0.78), st)
+    c.line(ic_pt(s, 0.86, 0.78), ic_pt(s, 0.14, 0.78), st)
+    c.line(ic_pt(s, 0.14, 0.78), ic_pt(s, 0.14, 0.28), st)
+}
+
+/// Draws a crisp, font-independent vector icon for an SF Symbol name on Linux.
+fn linux_icon(mut v: ui.View<Msg>, name: str, s: f32, weight: u8, color: ui.Color) {
+    v.canvas_static("g", ui.Size { w: s, h: s }) { mut c =>
+        let ws: f32 = if weight >= 2 { 1.15 } else if weight == 1 { 1.0 } else { 0.85 }
+        let sw = std.f32.max(1.25, s * 0.105 * ws)
+        let st = ui.canvas.StrokeStyle { width: sw, ink: color, caps: ui.CAP_ROUND }
+        let thin = ui.canvas.StrokeStyle { width: std.f32.max(1.1, sw * 0.80), ink: color, caps: ui.CAP_ROUND }
+        let heavy = ui.canvas.StrokeStyle { width: std.f32.max(1.5, sw * 1.25), ink: color, caps: ui.CAP_ROUND }
+        match name {
+            "house" | "house.fill" => {
+                c.line(ic_pt(s, 0.12, 0.48), ic_pt(s, 0.50, 0.16), st)
+                c.line(ic_pt(s, 0.50, 0.16), ic_pt(s, 0.88, 0.48), st)
+                c.line(ic_pt(s, 0.21, 0.44), ic_pt(s, 0.21, 0.84), st)
+                c.line(ic_pt(s, 0.79, 0.44), ic_pt(s, 0.79, 0.84), st)
+                c.line(ic_pt(s, 0.21, 0.84), ic_pt(s, 0.79, 0.84), st)
+                if name == "house.fill" {
+                    c.tri_solid(ic_pt(s, 0.21, 0.46), ic_pt(s, 0.50, 0.20), ic_pt(s, 0.79, 0.46), color, 0)
+                    c.line(ic_pt(s, 0.30, 0.56), ic_pt(s, 0.70, 0.56), heavy)
+                    c.line(ic_pt(s, 0.30, 0.68), ic_pt(s, 0.38, 0.68), heavy)
+                    c.line(ic_pt(s, 0.62, 0.68), ic_pt(s, 0.70, 0.68), heavy)
+                    c.line(ic_pt(s, 0.30, 0.78), ic_pt(s, 0.38, 0.78), heavy)
+                    c.line(ic_pt(s, 0.62, 0.78), ic_pt(s, 0.70, 0.78), heavy)
+                } else {
+                    c.line(ic_pt(s, 0.42, 0.84), ic_pt(s, 0.42, 0.58), thin)
+                    c.line(ic_pt(s, 0.58, 0.84), ic_pt(s, 0.58, 0.58), thin)
+                    c.line(ic_pt(s, 0.42, 0.58), ic_pt(s, 0.58, 0.58), thin)
+                }
+            }
+            "music.note.house.fill" => {
+                c.line(ic_pt(s, 0.12, 0.46), ic_pt(s, 0.50, 0.15), st)
+                c.line(ic_pt(s, 0.50, 0.15), ic_pt(s, 0.88, 0.46), st)
+                c.line(ic_pt(s, 0.20, 0.43), ic_pt(s, 0.20, 0.85), st)
+                c.line(ic_pt(s, 0.80, 0.43), ic_pt(s, 0.80, 0.85), st)
+                c.line(ic_pt(s, 0.20, 0.85), ic_pt(s, 0.80, 0.85), st)
+                ic_dot(mut c, s, 0.44, 0.69, std.f32.max(2.0, s * 0.16), color)
+                c.line(ic_pt(s, 0.50, 0.69), ic_pt(s, 0.50, 0.44), thin)
+                c.line(ic_pt(s, 0.50, 0.44), ic_pt(s, 0.63, 0.49), thin)
+            }
+            "sidebar.left" => {
+                ic_rect(mut c, s, 0.14, 0.20, 0.86, 0.80, st)
+                c.line(ic_pt(s, 0.40, 0.20), ic_pt(s, 0.40, 0.80), st)
+                c.line(ic_pt(s, 0.23, 0.36), ic_pt(s, 0.31, 0.36), thin)
+                c.line(ic_pt(s, 0.23, 0.50), ic_pt(s, 0.31, 0.50), thin)
+                c.line(ic_pt(s, 0.23, 0.64), ic_pt(s, 0.31, 0.64), thin)
+            }
+            "list.bullet" => {
+                for y in [0.28f32, 0.50, 0.72] {
+                    ic_dot(mut c, s, 0.20, y, std.f32.max(1.8, sw * 1.15), color)
+                    c.line(ic_pt(s, 0.38, y), ic_pt(s, 0.84, y), st)
+                }
+            }
+            "line.3.horizontal" => {
+                for y in [0.28f32, 0.50, 0.72] {
+                    c.line(ic_pt(s, 0.16, y), ic_pt(s, 0.84, y), st)
+                }
+            }
+            "magnifyingglass" | "plus.magnifyingglass" | "minus.magnifyingglass" => {
+                c.arc(ic_pt(s, 0.43, 0.43), s * 0.27, 0.0, 6.2831853, st)
+                c.line(ic_pt(s, 0.63, 0.63), ic_pt(s, 0.86, 0.86), heavy)
+                if name == "plus.magnifyingglass" {
+                    ic_plus(mut c, s, 0.43, 0.43, 0.12, thin)
+                } else if name == "minus.magnifyingglass" {
+                    c.line(ic_pt(s, 0.31, 0.43), ic_pt(s, 0.55, 0.43), thin)
+                }
+            }
+            "plus" => ic_plus(mut c, s, 0.50, 0.50, 0.31, st),
+            "plus.circle" | "plus.circle.fill" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st)
+                ic_plus(mut c, s, 0.50, 0.50, 0.18, st)
+            }
+            "minus" => c.line(ic_pt(s, 0.19, 0.50), ic_pt(s, 0.81, 0.50), st),
+            "minus.circle" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st)
+                c.line(ic_pt(s, 0.32, 0.50), ic_pt(s, 0.68, 0.50), st)
+            }
+            "xmark" => {
+                c.line(ic_pt(s, 0.22, 0.22), ic_pt(s, 0.78, 0.78), st)
+                c.line(ic_pt(s, 0.78, 0.22), ic_pt(s, 0.22, 0.78), st)
+            }
+            "xmark.circle" | "xmark.circle.fill" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st)
+                c.line(ic_pt(s, 0.36, 0.36), ic_pt(s, 0.64, 0.64), thin)
+                c.line(ic_pt(s, 0.64, 0.36), ic_pt(s, 0.36, 0.64), thin)
+            }
+            "trash" | "trash.fill" => {
+                c.line(ic_pt(s, 0.18, 0.28), ic_pt(s, 0.82, 0.28), st)
+                c.line(ic_pt(s, 0.38, 0.16), ic_pt(s, 0.62, 0.16), st)
+                c.line(ic_pt(s, 0.38, 0.16), ic_pt(s, 0.35, 0.28), thin)
+                c.line(ic_pt(s, 0.62, 0.16), ic_pt(s, 0.65, 0.28), thin)
+                c.line(ic_pt(s, 0.26, 0.28), ic_pt(s, 0.30, 0.84), st)
+                c.line(ic_pt(s, 0.74, 0.28), ic_pt(s, 0.70, 0.84), st)
+                c.line(ic_pt(s, 0.30, 0.84), ic_pt(s, 0.70, 0.84), st)
+                c.line(ic_pt(s, 0.43, 0.42), ic_pt(s, 0.43, 0.70), thin)
+                c.line(ic_pt(s, 0.57, 0.42), ic_pt(s, 0.57, 0.70), thin)
+            }
+            "checkmark" => {
+                c.line(ic_pt(s, 0.18, 0.54), ic_pt(s, 0.41, 0.76), heavy)
+                c.line(ic_pt(s, 0.41, 0.76), ic_pt(s, 0.84, 0.24), heavy)
+            }
+            "checkmark.circle" | "checkmark.circle.fill" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st)
+                c.line(ic_pt(s, 0.32, 0.52), ic_pt(s, 0.45, 0.66), st)
+                c.line(ic_pt(s, 0.45, 0.66), ic_pt(s, 0.70, 0.35), st)
+            }
+            "circle" => c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st),
+            "ellipsis" => {
+                let d = std.f32.max(2.0, s * 0.14)
+                ic_dot(mut c, s, 0.22, 0.50, d, color)
+                ic_dot(mut c, s, 0.50, 0.50, d, color)
+                ic_dot(mut c, s, 0.78, 0.50, d, color)
+            }
+            "chevron.left" => {
+                c.line(ic_pt(s, 0.64, 0.20), ic_pt(s, 0.34, 0.50), st)
+                c.line(ic_pt(s, 0.34, 0.50), ic_pt(s, 0.64, 0.80), st)
+            }
+            "chevron.right" => {
+                c.line(ic_pt(s, 0.36, 0.20), ic_pt(s, 0.66, 0.50), st)
+                c.line(ic_pt(s, 0.66, 0.50), ic_pt(s, 0.36, 0.80), st)
+            }
+            "chevron.down" => {
+                c.line(ic_pt(s, 0.20, 0.36), ic_pt(s, 0.50, 0.66), st)
+                c.line(ic_pt(s, 0.50, 0.66), ic_pt(s, 0.80, 0.36), st)
+            }
+            "chevron.up" => {
+                c.line(ic_pt(s, 0.20, 0.64), ic_pt(s, 0.50, 0.34), st)
+                c.line(ic_pt(s, 0.50, 0.34), ic_pt(s, 0.80, 0.64), st)
+            }
+            "command" => {
+                ic_rect(mut c, s, 0.36, 0.36, 0.64, 0.64, thin)
+                c.arc(ic_pt(s, 0.26, 0.26), s * 0.12, 1.57, 6.2831853, thin)
+                c.arc(ic_pt(s, 0.74, 0.26), s * 0.12, 3.1415927, 7.85, thin)
+                c.arc(ic_pt(s, 0.26, 0.74), s * 0.12, 0.0, 4.71, thin)
+                c.arc(ic_pt(s, 0.74, 0.74), s * 0.12, -1.57, 3.1415927, thin)
+            }
+            "heart" => ic_heart(mut c, s, st, false, color),
+            "heart.fill" => ic_heart(mut c, s, st, true, color),
+            "heart.slash" => {
+                ic_heart(mut c, s, thin, false, color)
+                c.line(ic_pt(s, 0.16, 0.16), ic_pt(s, 0.84, 0.84), st)
+            }
+            "play.fill" => c.tri_solid(ic_pt(s, 0.24, 0.15), ic_pt(s, 0.84, 0.50), ic_pt(s, 0.24, 0.85), color, 0),
+            "play.square" => {
+                ic_rect(mut c, s, 0.14, 0.18, 0.86, 0.82, st)
+                c.tri_solid(ic_pt(s, 0.40, 0.34), ic_pt(s, 0.68, 0.50), ic_pt(s, 0.40, 0.66), color, 0)
+            }
+            "pause" | "pause.fill" => {
+                let bar = ui.canvas.StrokeStyle { width: std.f32.max(2.0, s * 0.20), ink: color, caps: ui.CAP_ROUND }
+                c.line(ic_pt(s, 0.33, 0.22), ic_pt(s, 0.33, 0.78), bar)
+                c.line(ic_pt(s, 0.67, 0.22), ic_pt(s, 0.67, 0.78), bar)
+            }
+            "backward.fill" => {
+                c.tri_solid(ic_pt(s, 0.50, 0.22), ic_pt(s, 0.10, 0.50), ic_pt(s, 0.50, 0.78), color, 0)
+                c.tri_solid(ic_pt(s, 0.88, 0.22), ic_pt(s, 0.48, 0.50), ic_pt(s, 0.88, 0.78), color, 0)
+            }
+            "forward.fill" => {
+                c.tri_solid(ic_pt(s, 0.12, 0.22), ic_pt(s, 0.52, 0.50), ic_pt(s, 0.12, 0.78), color, 0)
+                c.tri_solid(ic_pt(s, 0.50, 0.22), ic_pt(s, 0.90, 0.50), ic_pt(s, 0.50, 0.78), color, 0)
+            }
+            "shuffle" => {
+                c.line(ic_pt(s, 0.14, 0.30), ic_pt(s, 0.34, 0.30), st)
+                c.line(ic_pt(s, 0.34, 0.30), ic_pt(s, 0.66, 0.70), st)
+                c.line(ic_pt(s, 0.66, 0.70), ic_pt(s, 0.84, 0.70), st)
+                c.line(ic_pt(s, 0.14, 0.70), ic_pt(s, 0.34, 0.70), st)
+                c.line(ic_pt(s, 0.34, 0.70), ic_pt(s, 0.66, 0.30), st)
+                c.line(ic_pt(s, 0.66, 0.30), ic_pt(s, 0.84, 0.30), st)
+                c.line(ic_pt(s, 0.74, 0.18), ic_pt(s, 0.86, 0.30), thin)
+                c.line(ic_pt(s, 0.74, 0.42), ic_pt(s, 0.86, 0.30), thin)
+                c.line(ic_pt(s, 0.74, 0.58), ic_pt(s, 0.86, 0.70), thin)
+                c.line(ic_pt(s, 0.74, 0.82), ic_pt(s, 0.86, 0.70), thin)
+            }
+            "repeat" | "repeat.1" => {
+                c.line(ic_pt(s, 0.28, 0.28), ic_pt(s, 0.74, 0.28), st)
+                c.line(ic_pt(s, 0.26, 0.72), ic_pt(s, 0.72, 0.72), st)
+                c.arc(ic_pt(s, 0.28, 0.50), s * 0.22, 1.57, 4.71, st)
+                c.arc(ic_pt(s, 0.72, 0.50), s * 0.22, -1.57, 1.57, st)
+                c.line(ic_pt(s, 0.64, 0.16), ic_pt(s, 0.76, 0.28), thin)
+                c.line(ic_pt(s, 0.64, 0.40), ic_pt(s, 0.76, 0.28), thin)
+                if name == "repeat.1" {
+                    c.line(ic_pt(s, 0.50, 0.39), ic_pt(s, 0.50, 0.61), thin)
+                    c.line(ic_pt(s, 0.44, 0.44), ic_pt(s, 0.50, 0.39), thin)
+                }
+            }
+            "speaker.wave.1.fill" => {
+                ic_speaker(mut c, s, color)
+                c.arc(ic_pt(s, 0.48, 0.50), s * 0.20, -0.82, 0.82, st)
+            }
+            "speaker.wave.2.fill" => {
+                ic_speaker(mut c, s, color)
+                c.arc(ic_pt(s, 0.48, 0.50), s * 0.18, -0.82, 0.82, thin)
+                c.arc(ic_pt(s, 0.48, 0.50), s * 0.34, -0.85, 0.85, thin)
+            }
+            "speaker.slash.fill" => {
+                ic_speaker(mut c, s, color)
+                c.line(ic_pt(s, 0.64, 0.37), ic_pt(s, 0.86, 0.63), st)
+                c.line(ic_pt(s, 0.86, 0.37), ic_pt(s, 0.64, 0.63), st)
+            }
+            "waveform" => {
+                let bar = ui.canvas.StrokeStyle { width: std.f32.max(1.5, s * 0.11), ink: color, caps: ui.CAP_ROUND }
+                c.line(ic_pt(s, 0.20, 0.42), ic_pt(s, 0.20, 0.58), bar)
+                c.line(ic_pt(s, 0.40, 0.24), ic_pt(s, 0.40, 0.76), bar)
+                c.line(ic_pt(s, 0.60, 0.34), ic_pt(s, 0.60, 0.66), bar)
+                c.line(ic_pt(s, 0.80, 0.18), ic_pt(s, 0.80, 0.82), bar)
+            }
+            "sparkles" | "sparkles.tv" => {
+                if name == "sparkles.tv" {
+                    ic_rect(mut c, s, 0.12, 0.20, 0.88, 0.70, st)
+                    c.line(ic_pt(s, 0.34, 0.82), ic_pt(s, 0.66, 0.82), st)
+                    c.line(ic_pt(s, 0.50, 0.70), ic_pt(s, 0.50, 0.82), thin)
+                    c.line(ic_pt(s, 0.50, 0.33), ic_pt(s, 0.50, 0.57), thin)
+                    c.line(ic_pt(s, 0.38, 0.45), ic_pt(s, 0.62, 0.45), thin)
+                } else {
+                    c.line(ic_pt(s, 0.50, 0.14), ic_pt(s, 0.50, 0.86), st)
+                    c.line(ic_pt(s, 0.14, 0.50), ic_pt(s, 0.86, 0.50), st)
+                    c.line(ic_pt(s, 0.30, 0.30), ic_pt(s, 0.70, 0.70), thin)
+                    c.line(ic_pt(s, 0.70, 0.30), ic_pt(s, 0.30, 0.70), thin)
+                }
+            }
+            "folder" | "folder.fill" => {
+                ic_folder(mut c, s, st)
+                if name == "folder.fill" {
+                    c.line(ic_pt(s, 0.22, 0.50), ic_pt(s, 0.78, 0.50), heavy)
+                    c.line(ic_pt(s, 0.22, 0.64), ic_pt(s, 0.78, 0.64), heavy)
+                }
+            }
+            "folder.badge.plus" => {
+                ic_folder(mut c, s, st)
+                ic_plus(mut c, s, 0.56, 0.57, 0.13, thin)
+            }
+            "music.note" => {
+                ic_dot(mut c, s, 0.34, 0.72, std.f32.max(2.6, s * 0.22), color)
+                c.line(ic_pt(s, 0.43, 0.72), ic_pt(s, 0.43, 0.20), st)
+                c.line(ic_pt(s, 0.43, 0.20), ic_pt(s, 0.74, 0.30), heavy)
+                c.line(ic_pt(s, 0.74, 0.30), ic_pt(s, 0.74, 0.46), thin)
+            }
+            "music.note.list" => {
+                c.line(ic_pt(s, 0.14, 0.30), ic_pt(s, 0.48, 0.30), st)
+                c.line(ic_pt(s, 0.14, 0.50), ic_pt(s, 0.48, 0.50), st)
+                c.line(ic_pt(s, 0.14, 0.70), ic_pt(s, 0.38, 0.70), st)
+                ic_dot(mut c, s, 0.62, 0.70, std.f32.max(2.2, s * 0.20), color)
+                c.line(ic_pt(s, 0.70, 0.70), ic_pt(s, 0.70, 0.26), st)
+                c.line(ic_pt(s, 0.70, 0.26), ic_pt(s, 0.88, 0.34), st)
+            }
+            "person" | "person.fill" => {
+                c.arc(ic_pt(s, 0.50, 0.33), s * 0.16, 0.0, 6.2831853, st)
+                c.arc(ic_pt(s, 0.50, 0.84), s * 0.31, 3.1415927, 6.2831853, st)
+            }
+            "pin" | "pin.fill" | "pin.slash" => {
+                c.line(ic_pt(s, 0.30, 0.20), ic_pt(s, 0.70, 0.20), heavy)
+                c.line(ic_pt(s, 0.38, 0.20), ic_pt(s, 0.38, 0.48), st)
+                c.line(ic_pt(s, 0.62, 0.20), ic_pt(s, 0.62, 0.48), st)
+                c.line(ic_pt(s, 0.26, 0.54), ic_pt(s, 0.74, 0.54), heavy)
+                c.line(ic_pt(s, 0.50, 0.54), ic_pt(s, 0.50, 0.86), st)
+                if name == "pin.slash" {
+                    c.line(ic_pt(s, 0.18, 0.18), ic_pt(s, 0.82, 0.82), st)
+                }
+            }
+            "pencil" | "square.and.pencil" => {
+                c.line(ic_pt(s, 0.22, 0.78), ic_pt(s, 0.72, 0.22), heavy)
+                c.tri_solid(ic_pt(s, 0.16, 0.84), ic_pt(s, 0.20, 0.66), ic_pt(s, 0.34, 0.80), color, 0)
+            }
+            "link" => {
+                c.line(ic_pt(s, 0.38, 0.62), ic_pt(s, 0.62, 0.38), st)
+                c.arc(ic_pt(s, 0.34, 0.66), s * 0.18, 0.4, 3.5, st)
+                c.arc(ic_pt(s, 0.66, 0.34), s * 0.18, -2.7, 0.4, st)
+            }
+            "quote.bubble" => {
+                c.line(ic_pt(s, 0.16, 0.20), ic_pt(s, 0.84, 0.20), st)
+                c.line(ic_pt(s, 0.84, 0.20), ic_pt(s, 0.84, 0.68), st)
+                c.line(ic_pt(s, 0.84, 0.68), ic_pt(s, 0.46, 0.68), st)
+                c.line(ic_pt(s, 0.46, 0.68), ic_pt(s, 0.28, 0.84), st)
+                c.line(ic_pt(s, 0.28, 0.84), ic_pt(s, 0.28, 0.68), st)
+                c.line(ic_pt(s, 0.28, 0.68), ic_pt(s, 0.16, 0.68), st)
+                c.line(ic_pt(s, 0.16, 0.68), ic_pt(s, 0.16, 0.20), st)
+                c.line(ic_pt(s, 0.32, 0.38), ic_pt(s, 0.68, 0.38), thin)
+                c.line(ic_pt(s, 0.32, 0.52), ic_pt(s, 0.58, 0.52), thin)
+            }
+            "slider.vertical.3" => {
+                let d = std.f32.max(2.0, s * 0.16)
+                c.line(ic_pt(s, 0.22, 0.18), ic_pt(s, 0.22, 0.82), thin)
+                c.line(ic_pt(s, 0.50, 0.18), ic_pt(s, 0.50, 0.82), thin)
+                c.line(ic_pt(s, 0.78, 0.18), ic_pt(s, 0.78, 0.82), thin)
+                ic_dot(mut c, s, 0.22, 0.38, d, color)
+                ic_dot(mut c, s, 0.50, 0.64, d, color)
+                ic_dot(mut c, s, 0.78, 0.34, d, color)
+            }
+            "slider.horizontal.3" => {
+                let d = std.f32.max(2.0, s * 0.16)
+                c.line(ic_pt(s, 0.16, 0.26), ic_pt(s, 0.84, 0.26), thin)
+                c.line(ic_pt(s, 0.16, 0.50), ic_pt(s, 0.84, 0.50), thin)
+                c.line(ic_pt(s, 0.16, 0.74), ic_pt(s, 0.84, 0.74), thin)
+                ic_dot(mut c, s, 0.36, 0.26, d, color)
+                ic_dot(mut c, s, 0.66, 0.50, d, color)
+                ic_dot(mut c, s, 0.44, 0.74, d, color)
+            }
+            "gear" | "gearshape" | "gearshape.fill" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.20, 0.0, 6.2831853, st)
+                for k in 0u64..8 {
+                    let a = k.to_f32() * 0.78539816
+                    let (ca, sa) = (a.cos(), a.sin())
+                    c.line(ic_pt(s, 0.50 + ca * 0.27, 0.50 + sa * 0.27), ic_pt(s, 0.50 + ca * 0.40, 0.50 + sa * 0.40), heavy)
+                }
+            }
+            "square.stack" => {
+                c.line(ic_pt(s, 0.28, 0.18), ic_pt(s, 0.82, 0.18), thin)
+                c.line(ic_pt(s, 0.82, 0.18), ic_pt(s, 0.82, 0.70), thin)
+                ic_rect(mut c, s, 0.16, 0.30, 0.70, 0.84, st)
+            }
+            "square.grid.2x2" => {
+                ic_rect(mut c, s, 0.16, 0.16, 0.43, 0.43, thin)
+                ic_rect(mut c, s, 0.57, 0.16, 0.84, 0.43, thin)
+                ic_rect(mut c, s, 0.16, 0.57, 0.43, 0.84, thin)
+                ic_rect(mut c, s, 0.57, 0.57, 0.84, 0.84, thin)
+            }
+            "square.grid.3x3" => {
+                let d = std.f32.max(1.8, s * 0.15)
+                for y in [0.22f32, 0.50, 0.78] {
+                    for x in [0.22f32, 0.50, 0.78] { ic_dot(mut c, s, x, y, d, color) }
+                }
+            }
+            "text.append" | "text.badge.plus" => {
+                c.line(ic_pt(s, 0.14, 0.28), ic_pt(s, 0.82, 0.28), st)
+                c.line(ic_pt(s, 0.14, 0.50), ic_pt(s, 0.62, 0.50), st)
+                c.line(ic_pt(s, 0.14, 0.72), ic_pt(s, 0.46, 0.72), st)
+                ic_plus(mut c, s, 0.72, 0.68, 0.14, st)
+            }
+            "text.line.first.and.arrowtriangle.forward" => {
+                c.tri_solid(ic_pt(s, 0.14, 0.20), ic_pt(s, 0.34, 0.30), ic_pt(s, 0.14, 0.40), color, 0)
+                c.line(ic_pt(s, 0.44, 0.30), ic_pt(s, 0.86, 0.30), st)
+                c.line(ic_pt(s, 0.14, 0.54), ic_pt(s, 0.86, 0.54), st)
+                c.line(ic_pt(s, 0.14, 0.76), ic_pt(s, 0.86, 0.76), st)
+            }
+            "dot.radiowaves.left.and.right" => {
+                ic_dot(mut c, s, 0.50, 0.50, std.f32.max(2.0, s * 0.16), color)
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.22, -0.80, 0.80, thin)
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.37, -0.80, 0.80, thin)
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.22, 2.34, 3.94, thin)
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.37, 2.34, 3.94, thin)
+            }
+            "arrow.uturn.backward" => {
+                c.line(ic_pt(s, 0.20, 0.34), ic_pt(s, 0.60, 0.34), st)
+                c.arc(ic_pt(s, 0.60, 0.55), s * 0.21, -1.57, 1.57, st)
+                c.line(ic_pt(s, 0.60, 0.76), ic_pt(s, 0.28, 0.76), st)
+                c.line(ic_pt(s, 0.34, 0.20), ic_pt(s, 0.18, 0.34), thin)
+                c.line(ic_pt(s, 0.34, 0.48), ic_pt(s, 0.18, 0.34), thin)
+            }
+            "arrow.up.left.and.arrow.down.right" => {
+                c.line(ic_pt(s, 0.18, 0.18), ic_pt(s, 0.44, 0.44), st)
+                c.line(ic_pt(s, 0.18, 0.18), ic_pt(s, 0.38, 0.18), st)
+                c.line(ic_pt(s, 0.18, 0.18), ic_pt(s, 0.18, 0.38), st)
+                c.line(ic_pt(s, 0.82, 0.82), ic_pt(s, 0.56, 0.56), st)
+                c.line(ic_pt(s, 0.82, 0.82), ic_pt(s, 0.62, 0.82), st)
+                c.line(ic_pt(s, 0.82, 0.82), ic_pt(s, 0.82, 0.62), st)
+            }
+            "clock" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st)
+                c.line(ic_pt(s, 0.50, 0.29), ic_pt(s, 0.50, 0.50), thin)
+                c.line(ic_pt(s, 0.50, 0.50), ic_pt(s, 0.66, 0.58), thin)
+            }
+            "clock.arrow.circlepath" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.34, -2.1, 3.6, st)
+                c.line(ic_pt(s, 0.16, 0.28), ic_pt(s, 0.16, 0.47), thin)
+                c.line(ic_pt(s, 0.16, 0.47), ic_pt(s, 0.35, 0.44), thin)
+                c.line(ic_pt(s, 0.50, 0.32), ic_pt(s, 0.50, 0.50), thin)
+                c.line(ic_pt(s, 0.50, 0.50), ic_pt(s, 0.64, 0.58), thin)
+            }
+            "exclamationmark.circle" => {
+                c.arc(ic_pt(s, 0.50, 0.50), s * 0.36, 0.0, 6.2831853, st)
+                c.line(ic_pt(s, 0.50, 0.30), ic_pt(s, 0.50, 0.56), st)
+                ic_dot(mut c, s, 0.50, 0.70, std.f32.max(1.8, sw * 1.1), color)
+            }
+            "exclamationmark.triangle" | "exclamationmark.triangle.fill" => {
+                c.line(ic_pt(s, 0.50, 0.16), ic_pt(s, 0.14, 0.82), st)
+                c.line(ic_pt(s, 0.50, 0.16), ic_pt(s, 0.86, 0.82), st)
+                c.line(ic_pt(s, 0.14, 0.82), ic_pt(s, 0.86, 0.82), st)
+                c.line(ic_pt(s, 0.50, 0.38), ic_pt(s, 0.50, 0.58), thin)
+                ic_dot(mut c, s, 0.50, 0.70, std.f32.max(1.6, sw), color)
+            }
+            "wifi.slash" => {
+                c.arc(ic_pt(s, 0.50, 0.76), s * 0.44, -2.35, -0.79, thin)
+                c.arc(ic_pt(s, 0.50, 0.76), s * 0.28, -2.35, -0.79, thin)
+                ic_dot(mut c, s, 0.50, 0.76, std.f32.max(2.0, s * 0.14), color)
+                c.line(ic_pt(s, 0.16, 0.18), ic_pt(s, 0.84, 0.84), st)
+            }
+            "keyboard" => {
+                ic_rect(mut c, s, 0.10, 0.26, 0.90, 0.74, st)
+                for x in [0.24f32, 0.40, 0.56, 0.72] {
+                    ic_dot(mut c, s, x, 0.42, std.f32.max(1.4, sw * 0.95), color)
+                }
+                c.line(ic_pt(s, 0.28, 0.60), ic_pt(s, 0.72, 0.60), thin)
+            }
+            "star" | "star.fill" => {
+                let outer = 0.38f32
+                let inner = 0.16f32
+                let px0 = 0.50f32
+                let py0 = 0.52f32
+                for k in 0u64..10 {
+                    let a0 = -1.5707963 + k.to_f32() * 0.6283185
+                    let a1 = -1.5707963 + (k + 1).to_f32() * 0.6283185
+                    let r0 = if k % 2 == 0 { outer } else { inner }
+                    let r1 = if k % 2 == 0 { inner } else { outer }
+                    c.line(ic_pt(s, px0 + a0.cos() * r0, py0 + a0.sin() * r0), ic_pt(s, px0 + a1.cos() * r1, py0 + a1.sin() * r1), thin)
+                }
+            }
+            _ => ic_dot(mut c, s, 0.50, 0.50, std.f32.max(2.0, s * 0.22), color),
+        }
+    }
+}
+
+/// The words of a button that shows none, for VoiceOver.
+fn unseen(mut v: ui.View<Msg>, key: str, label: str, st: ui.Style, move msg: Msg) {
+    v.button_box(key, label, .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0), pad: ui.Insets.zero(), ..st }), msg)
+}
+
+/// A button that is only a symbol. `still` while the page rolls: then nothing lights up under the pointer, and what is
+/// drawn doesn't depend on where that is.
+fn icon(mut v: ui.View<Msg>, way: Way, key: str, name: str, label: str, box: f32, size: f32, rgb: u32, move msg: Msg) {
+    let hot = (!way.still && v.hover_within(v.scope_id().child(key)))
+    v.stack(key, ui.Box { w: px(box), h: px(box) }) { v =>
+        unseen(mut v, "b", label, ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.09)), pressed_bg: .Some(white(0.16)) }, msg)
+        symbol(mut v, way, "i", name, box, size, 2, ink(if !hot { rgb } else if rgb == BLOOD { BRIGHT } else { TEXT }))
+        v.decorative()
+    }
+    tip(mut v, label, hot)
+}
+
+/// Has the node just closed say its name when the pointer rests on it. `hot` spares the messages once that is known.
+fn tip(mut v: ui.View<Msg>, label: str, hot: bool) { v.on_input { move e => tip_of(e, label, hot) } }
+fn tip_of(e: ui.InputEvent, label: str, hot: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => if hot { .Pass } else { .Send(.TipOver { label: label.clone(), x: e.rect.x + e.rect.w * 0.5, top: e.rect.y, bottom: e.rect.y + e.rect.h }) }
+        .Leave => .Send(.TipOut(label.clone()))
+        _ => .Pass
+    }
+}
+
+/// The key that does the same, for the tooltips.
+fn key_of(label: str) -> str {
+    if std.os.target() is .Linux {
+        // The primary modifier is Control here, not Command, and Delete is Del.
+        return match label {
+            "Play" | "Pause" => "Space", "Next" => "Ctrl+→", "Previous" => "Ctrl+←", "Shuffle" | "Shuffle is on" => "S", "Repeat" => "R", "Mute" => "M", "Add to playlist" => "A", "Lyrics" => "L", "Queue" => "Q", "Equalizer" => "E", "Now playing" => "P",
+            "Visualizer" | "Back to the library" => "V", "Commands" => "Ctrl+K", "New playlist" => "Ctrl+N", "Find in this list" => "Ctrl+F", "Back" => "Ctrl+[", "Forward" => "Ctrl+]", "Full screen" => "F11", "Sliders" => "O", "The next visual" => "N",
+            "Delete" => "Del", "Settings" => "Ctrl+,", _ => "",
+        }
+    }
+    match label {
+        "Play" | "Pause" => "Space", "Next" => "⌘→", "Previous" => "⌘←", "Shuffle" | "Shuffle is on" => "S", "Repeat" => "R", "Mute" => "M", "Add to playlist" => "A", "Lyrics" => "L", "Queue" => "Q", "Equalizer" => "E", "Now playing" => "P",
+        "Visualizer" | "Back to the library" => "V", "Commands" => "⌘K", "New playlist" => "⌘N", "Find in this list" => "⌘F", "Back" => "⌘[", "Forward" => "⌘]", "Full screen" => "⌃⌘F", "Sliders" => "O", "The next visual" => "N",
+        "Delete" => "⌫", "Settings" => "⌘,", _ => "",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Lamp { Off, On }
+fn lamp(on: bool) -> Lamp { if on { .On } else { .Off } }
+
+/// The same with a dot under it while it is on.
+fn switch(mut v: ui.View<Msg>, way: Way, key: str, name: str, label: str, lit: Lamp, box: f32, size: f32, move msg: Msg) {
+    let on = lit is .On
+    v.stack(key, ui.Box { w: px(box), h: px(box) }) { v =>
+        icon(mut v, way, "b", name, label, box, size, if on { BLOOD } else { DIM }, msg)
+        if on {
+            v.col("dot", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 1.0 } }) { v =>
+                v.decorative()
+                v.rect("d", ui.Box { w: px(4.0), h: px(4.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink(BLOOD)) }) })
+            }
+        }
+    }
+}
+
+/// A pill with words in it.
+fn pill(mut v: ui.View<Msg>, key: str, label: str, symbol_name: str, strong: bool, move msg: Msg) {
+    let fg = if strong { 0xffffffu32 } else { TEXT }
+    let st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(if strong { ink(BLOOD) } else { white(0.09) })
+        hover_bg: .Some(if strong { ink(BRIGHT) } else { white(0.15) })
+        pressed_bg: .Some(if strong { ink(0xb80d24) } else { white(0.2) })
+    })
+    v.row(key, ui.Box { w: .Hug, h: px(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0), style: st }) { v =>
+        v.on_click(msg)
+        if !symbol_name.is_empty() { symbol(mut v, Way { still: false, k: 0.0 }, "i", symbol_name, 16.0, 13.0, 2, ink(fg)) }
+        v.text("t", label, v.style(type_of(14.5, HALF, fg)))
+    }
+}
+
+/// A picture with round corners, or what stands for one that is missing or on its way.
+fn cover(mut v: ui.View<Msg>, look: Look, key: str, url: str, name: str, size: f32, radius: f32) {
+    if url == LIKED {
+        v.stack(key, ui.Box { w: px(size), h: px(size), style: v.style(ui.Style { radius, gradient: .Some(ui.Gradient { from: ink(BRIGHT), to: ink(0x4a0612), vertical: true }) }) }) { v =>
+            v.decorative()
+            sign(mut v, look, "h", "heart", size, size * 0.42, 0xffffff, true)
+        }
+        return
+    }
+    if url.starts_with(MOSAIC) {
+        let four = parts(url)
+        let half = size * 0.5
+        v.col(key, ui.Box { w: px(size), h: px(size), style: v.style(ui.Style { radius, clip_children: true }) }) { v =>
+            v.decorative()
+            for i in 0u64..2 { v.row_ix(i, ui.Box { h: px(half) }) { v => for j in 0u64..2 { if i * 2 + j < four.len() { cover(mut v, look, ["l", "r"][j], four[i * 2 + j], name, half, 0.0) } } } }
+        }
+        return
+    }
+    let c = look.covers.get(url, size > 64.0)
+    let st = v.style(ui.Style { radius, clip_children: true, bg: .Some(ink(0x1d1617)) })
+    v.stack(key, ui.Box { w: px(size), h: px(size), style: st }) { v =>
+        v.decorative()
+        if !c.is_none() {
+            v.image("i", ui.Size { w: size, h: size }, c)
+        } else if url.is_empty() {
+            // Its own first letter on a red of its own.
+            let n: u64 = 7
+            for i in 0..name.len() { n = (n * 31 + name.byte(i).to_u64()) % 997 }
+            let deep = [0x5c0a18u32, 0x7a0d1f, 0x3d0a14, 0x8a1226, 0x4a1020, 0x2c0c12][n % 6]
+            let lit = [0xc1122fu32, 0xe0383f, 0x8a1230, 0xd9502f, 0xa3123f, 0x7a1a24][n / 6 % 6]
+            v.rect("g", ui.Box { h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(lit), to: ink(deep), vertical: true }) }) })
+            if size >= 32.0 {
+                let end = name.floor_char_boundary(std.num.min(4, name.len()))
+                let first: str = ""
+                for ch in name[0..end].chars() {
+                    if first.is_empty() { std.text.push_char(mut first, ch) }
+                }
+                v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                    v.text("l", first, v.style(ui.Style { color: .Some(white(0.92)), font: ui.Font.aligned(size * 0.5, TITLES, .Center) }))
+                }
+            }
+        } else {
+            v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                symbol(mut v, look.way(), "n", "music.note", size * 0.5, size * 0.3, 1, white(0.12))
+            }
+        }
+    }
+}
+
+/// The picture of a playlist, an album or an artist: where a playlist has none of its own, the one made of its songs as
+/// they are now, whatever `url` was when `uri` was told of.
+fn face(mut v: ui.View<Msg>, look: Look, s: State, uri: str, url: str, name: str, size: f32, radius: f32) {
+    let now = if sort_of(uri) is .Playlist { look.covers.steady(uri, s.lib.art(uri, url), size > 128.0) } else { url.clone() }
+    cover(mut v, look, "c", now, name, size, radius)
+}
+
+/// A slider: a line with a round head that shows under the pointer. `at` is 0 to 1; `send` gets the same.
+fn slider(mut v: ui.View<Msg>, way: Way, key: str, label: str, at: f32, w: f32, send: f32 -> Msg) { slider_held(mut v, way, key, label, at, w) { x, _ => send(x) } }
+
+/// The same for what moves the slider itself: `send` also hears whether it is still pulled.
+fn slider_held(mut v: ui.View<Msg>, way: Way, key: str, label: str, at: f32, w: f32, send: (f32, bool) -> Msg) {
+    let x = std.f32.clamp(at, 0.0, 1.0) * w
+    let id = v.scope_id().child(key)
+    let hot = (!way.still && v.hover_within(id))
+    v.stack(key, ui.Box { w: px(w), h: px(20.0) }) { v =>
+        v.button_box("b", label, .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) }), send(std.f32.min(at + 0.05, 1.0), false))
+        v.describe_u64(0, (at * 100.0).to_u64())
+        v.on_drag { e => match e.kind { .Cancel => .None, _ => .Some(send(e.ratio_x(), !(e.kind is .End))) } }
+        v.on_key(.Left, ui.Mods {}, send(std.f32.max(at - 0.05, 0.0), false))
+        v.on_key(.Right, ui.Mods {}, send(std.f32.min(at + 0.05, 1.0), false))
+        v.row("t", ui.Box { h: .Fill, align: .Center }) { v =>
+            v.decorative()
+            v.rect("on", ui.Box { w: px(x), h: px(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(if hot { BLOOD } else { TEXT })) }) })
+            v.rect("off", ui.Box { w: .Fill, h: px(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(white(0.16)) }) })
+        }
+        if hot {
+            v.row("h", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: std.f32.clamp(x - 6.0, 0.0, w - 12.0), top: 0.0, right: 0.0, bottom: 0.0 } }) { v =>
+                v.decorative()
+                v.rect("k", ui.Box { w: px(12.0), h: px(12.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink(TEXT)) }) })
+            }
+        }
+    }
+}
+
+/// Two colours between them: 0 is `a`.
+fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
+
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fill, px(h)) }
+
+pub fn Look.close(move l: Look) {
+    let Look { covers, .. } = move l
+    Covers.close(move covers)
+}
+
+/// For a window with `k` of the screen's pixels to a point.
+pub fn Look.new(kind: Type, k: f32) -> Look {
+    let look = Look { covers: Covers.new(), visual: ui.ImageId.none(), level: 0.0, title: kind.title_scale(), k }
+    look.covers.scale = k
+    look
+}

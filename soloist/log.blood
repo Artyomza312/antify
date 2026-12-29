@@ -1,0 +1,42 @@
+/// A log of the steps, for finding out why something does not work: off, unless there is a file "debug" beside the program
+/// when it is switched on. It goes to "debug.log" there, and has no keys, names, titles or addresses in it.
+namespace soloist
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn log(s: Soloist, what: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !s.debug { return }
+    let day_ms = (std.time.wall_ns() / 1_000_000 % 86_400_000).to_u64()
+    let line = "${two(day_ms / 3_600_000)}:${two(day_ms / 60_000 % 60)}:${two(day_ms / 1000 % 60)}.${day_ms % 1000 / 100} UTC $what\n"
+    try {
+        let f = std.sys.Fs.open("${s.config.folder}/debug.log", .Append)?
+        std.sys.Fs.write_all(f, std.bytes.of_str(line)) ?? ()
+        std.sys.Fs.close_quiet(move f)
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// A line from whoever uses it, under the same rule.
+pub fn Soloist.is_debug(s: Soloist) -> bool { s.debug }
+pub fn Soloist.note(s: Soloist, what: str) needs { std.sys.Fs, std.sys.Clock } { log(s, what) }
+
+priv fn kind_of(uri: str) -> str {
+    if uri.is_empty() { return "no list" }
+    if uri == LIKED_LIST || uri.ends_with(":collection") { return "Liked Songs" }
+    for k in ["playlist", "album", "artist", "show", "track", "webapi"] { if uri.starts_with("spotify:$k:") { return "a $k" } }
+    "something else"
+}
+
+/// A line of Soloist's own log in words of ours; `.None` for the many that say nothing to us, or a name.
+priv fn known(line: str) -> Option<str> {
+    let mark = "play, context uri: "
+    if line.contains(mark) {
+        let rest = line[(line.find(mark) ?? 0) + mark.len()..].clone()
+        return .Some("play of ${kind_of(rest[0..rest.find(",") ?? rest.len()])}")
+    }
+    if after(line, "parseLoadedContext failed: ") is .Some(code) { return .Some("a list could not be loaded: ${std.num.parse_u64(code) ?? 0}") }
+    for w in [
+        "connect-state/v1/player/command", "session_access_denied", "session_auth_info_not_found", "Access denied from backend", "LOGGED_OUT -> LOGGING_IN", "LOGGING_IN -> LOGGED_OUT", "LOGGING_IN -> LOGGED_IN",
+        "received addUser", "restoring session", "client expires in", "login failed", "logged in", "logged out", "became active device", "no longer active device", "Unknown end of list action", "stopped", "ready,",
+    ] { if line.contains(w) { return .Some(w.clone()) } }
+    .None
+}

@@ -1,0 +1,10 @@
+/// The player's first form: `music`, which signs in to Spotify and plays a song. It joins the other packages.
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "librespot", allow_ffi: true }
+        Dep { name: "sound", allow_ffi: true }
+        Dep { name: "vorbis" }
+    ]
+}

@@ -1,0 +1,119 @@
+/// Spotify's ids: 16 bytes, written as 22 letters and digits in addresses and links.
+namespace librespot
+
+priv const BASE62: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+@derive(Copy, Eq, Hash)
+pub struct Id { priv hi: u64, priv lo: u64 }
+
+impl std.Show for Id {
+    fn show(x: Self, mut s: str) { s.push(x.text()) }
+}
+
+/// An id from its 16 bytes.
+pub fn Id.from_bytes(b: [u8]) -> Option<Id> {
+    if b.len() != 16 { return .None }
+    .Some(Id { hi: std.bytes.load_u64_be(b, 0), lo: std.bytes.load_u64_be(b, 8) })
+}
+
+pub fn Id.bytes(x: Id) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..8 {
+        out[i] = (x.hi >> (56 - 8 * i)).to_u8()
+        out[8 + i] = (x.lo >> (56 - 8 * i)).to_u8()
+    }
+    out
+}
+
+/// An id from its 22 letters and digits.
+pub fn Id.parse(s: str) -> Option<Id> {
+    if s.len() != 22 { return .None }
+    // Four 32-bit limbs, the highest first.
+    let n: [u64; 4] = [0, 0, 0, 0]
+    for i in 0u64..22 {
+        let c = s.byte(i)
+        let carry: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 36 }
+            else { return .None }
+        for k in 0u64..4 {
+            let j = 3 - k
+            let v = n[j] * 62 + carry
+            n[j] = v & 0xffffffff
+            carry = v >> 32
+        }
+        if carry != 0 { return .None }
+    }
+    .Some(Id { hi: (n[0] << 32) | n[1], lo: (n[2] << 32) | n[3] })
+}
+
+/// The 22 letters and digits.
+pub fn Id.text(x: Id) -> str {
+    let n: [u64; 4] = [x.hi >> 32, x.hi & 0xffffffff, x.lo >> 32, x.lo & 0xffffffff]
+    let out: [u8; 22] = [0; 22]
+    for i in 0u64..22 {
+        let left: u64 = 0
+        for j in 0u64..4 {
+            let v = (left << 32) | n[j]
+            n[j] = v / 62
+            left = v % 62
+        }
+        out[21 - i] = BASE62.byte(left)
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// What an address points at.
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind { Track, Episode, Album, Artist, Playlist, Show }
+
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Track => "track", .Episode => "episode", .Album => "album",
+        .Artist => "artist", .Playlist => "playlist", .Show => "show",
+    }
+}
+
+/// A thing on Spotify: `spotify:track:4GNcXTGWmnZ3ySrqvol3o4`.
+@derive(Copy, Eq, Hash)
+pub struct Uri { pub kind: Kind, pub id: Id }
+
+impl std.Show for Uri {
+    fn show(x: Self, mut s: str) { s.push(x.text()) }
+}
+
+pub fn Uri.text(u: Uri) -> str { "spotify:${u.kind.word()}:${u.id.text()}" }
+
+/// Reads an address (`spotify:track:..`, also `spotify:user:x:playlist:..`) or a link
+/// (`https://open.spotify.com/intl-de/track/..?si=..`).
+pub fn Uri.parse(text: str) -> Uri fails { Error } {
+    let s = text.trim()
+    let parts: Vec<str> = if s.starts_with("spotify:") {
+        s.split(":")
+    } else {
+        let mark = "open.spotify.com/"
+        let at = s.find(mark) ?? s.len()
+        if at == s.len() || !(at == 0 || s.starts_with("https://") || s.starts_with("http://")) { fail .BadLink { text: s } }
+        let end = s.len()
+        for i in at..s.len() {
+            if s.byte(i) == '?' || s.byte(i) == '#' {
+                end = i
+                break
+            }
+        }
+        let path = s[at + mark.len()..end].clone()
+        path.split("/")
+    }
+    // The kind and the id are the last two parts that say something.
+    for i in 1..parts.len() {
+        let kind: Option<Kind> = match parts[i - 1] {
+            "track" => .Some(.Track), "episode" => .Some(.Episode), "album" => .Some(.Album),
+            "artist" => .Some(.Artist), "playlist" => .Some(.Playlist), "show" => .Some(.Show),
+            _ => .None,
+        }
+        if kind is .Some(k) {
+            if Id.parse(parts[i]) is .Some(id) { return Uri { kind: k, id } }
+        }
+    }
+    fail .BadLink { text: s }
+}

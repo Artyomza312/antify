@@ -1,0 +1,401 @@
+/// Playlists, the library of them, and lyrics.
+namespace librespot
+
+/// One row of a playlist. `uri` may be a song, an episode, or a local file that only its owner has.
+pub struct Row {
+    pub uri: str
+    pub added_by: str = ""
+    pub added_ms: i64 = 0
+    /// Spotify's own mark of this row, which stays when it moves; "" when it has none.
+    pub mark: str = ""
+    /// Of a playlist in the library: whether it shows on the person's profile.
+    pub public: bool = false
+}
+
+pub struct Playlist {
+    pub uri: Uri
+    pub name: str = ""
+    pub about: str = ""
+    /// The owner's user name; `Session.people` knows what they call themselves.
+    pub owner: str = ""
+    pub covers: Vec<Cover> = []
+    pub collaborative: bool = false
+    /// Whether this account may change its songs, and its name and words.
+    pub can_edit: bool = false
+    pub can_rename: bool = false
+    /// All its rows, of which `rows` may be a part, from `from` on.
+    pub total: u64 = 0
+    pub from: u64 = 0
+    pub rows: Vec<Row> = []
+    /// Which state of the list this is. Every change makes a new one.
+    pub revision: Vec<u8> = []
+}
+
+/// What `rows` name that we can look up.
+pub fn playable(rows: Vec<Row>) -> Vec<Uri> {
+    let out: Vec<Uri> = []
+    for r in rows {
+        let u = Uri.parse(r.uri) ?? continue
+        if u.kind is .Track | .Episode { out.push(u) }
+    }
+    out
+}
+
+priv const DOING_LIST: str = "reading a playlist"
+
+priv fn list_ask(uri: Uri, from: u64, count: u64) -> Ask {
+    Ask { path: "/playlist/v2/playlist/${uri.id.text()}?decorate=revision,length,attributes,owner,capabilities&from=$from&length=$count", doing: DOING_LIST }
+}
+
+/// The number of a list's state: the first four bytes of its revision. Every change counts it up.
+priv fn count_of(revision: [u8]) -> u64 {
+    if revision.len() < 4 { return 0 }
+    let n: u64 = 0
+    for i in 0u64..4 { n = n * 256 + revision[i].to_u64() }
+    n
+}
+
+/// An Item of a list, playlist or library.
+priv fn read_row(item: [u8]) -> Row fails { Error } {
+    let r = Row { uri: "" }
+    for q in parts(item, DOING_LIST)? {
+        if q.n == 1 { r.uri = words(cut(item, q)) }
+        if q.n == 2 {
+            let a = cut(item, q)
+            for z in parts(a, DOING_LIST)? {
+                if z.n == 1 { r.added_by = words(cut(a, z)) }
+                if z.n == 2 { r.added_ms = z.value.to_i64() }
+                if z.n == 10 { r.public = z.value != 0 }
+                if z.n == 12 { r.mark = std.enc.hex_str(cut(a, z)) }
+            }
+        }
+    }
+    r
+}
+
+/// The covers in ListAttributes: sized ones, or the one picture every list may have.
+priv fn list_covers(attributes: [u8]) -> Vec<Cover> fails { Error } {
+    let out: Vec<Cover> = []
+    let picture = ""
+    for p in parts(attributes, DOING_LIST)? {
+        let b = cut(attributes, p)
+        if p.n == 3 && p.to > p.from { picture = std.enc.hex_str(b) }
+        if p.n == 13 {
+            let url = words(deep(b, [2], DOING_LIST)?)
+            let width: u32 = match words(deep(b, [1], DOING_LIST)?) { "small" => 60, "default" => 300, "large" => 640, _ => 0 }
+            if url.starts_with("https://") { out.push(Cover { url, width }) }
+        }
+    }
+    if out.is_empty() && !picture.is_empty() { out.push(Cover { url: "https://i.scdn.co/image/$picture", width: 0 }) }
+    out.sort_by { a, b => a.width.cmp(b.width) }
+    out
+}
+
+/// A SelectedListContent.
+priv fn read_list(uri: Uri, body: [u8]) -> Playlist fails { Error } {
+    let p = Playlist { uri }
+    for f in parts(body, DOING_LIST)? {
+        let b = cut(body, f)
+        match f.n {
+            1 => { p.revision = owned(b) },
+            2 => { p.total = f.value },
+            3 => {
+                p.name = words(deep(b, [1], DOING_LIST)?)
+                p.about = words(deep(b, [2], DOING_LIST)?)
+                p.covers = list_covers(b)?
+                for a in parts(b, DOING_LIST)? { if a.n == 4 { p.collaborative = a.value != 0 } }
+            },
+            5 => for i in parts(b, DOING_LIST)? {
+                if i.n == 1 { p.from = i.value }
+                if i.n == 3 { p.rows.push(read_row(cut(b, i))?) }
+            },
+            16 => { p.owner = words(b) },
+            18 => for c in parts(b, DOING_LIST)? {
+                if c.n == 4 { p.can_rename = c.value != 0 }
+                if c.n == 5 { p.can_edit = c.value != 0 }
+            },
+            _ => {},
+        }
+    }
+    p
+}
+
+priv fn no_playlist(e: Error) -> Error {
+    if e is .Http { status, .. } && (status == 404 || status == 400 || status == 403) { .NotFound { what: "that playlist, or it is private" } } else { e.clone() }
+}
+
+/// Rows `from` to `from + count` of a playlist, with its name and length. A `count` of 0 reads only those.
+pub fn Session.playlist(mut s: Session, uri: Uri, from: u64 = 0, count: u64 = 500) -> Playlist needs { World } fails { Error } {
+    if !(uri.kind is .Playlist) { fail .BadLink { text: uri.text() } }
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            if way is .WebApi { return web_playlist(mut s, uri, from, count)? }
+            let p = read_list(uri, ask(mut s, list_ask(uri, from, count))?)?
+            if p.owner == s.account.user {
+                p.can_edit = true
+                p.can_rename = true
+            }
+            return p
+        } catch { e => {
+            last = no_playlist(e)
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+/// All rows of a playlist, however long: 1000 at a time, six such pages at once.
+pub fn Session.whole_playlist(mut s: Session, uri: Uri) -> Playlist needs { World } fails { Error } {
+    for _ in 0u64..4 {
+        let p = s.playlist(uri, 0, 1000)?
+        let asks: Vec<Ask> = []
+        let at = p.rows.len()
+        if at >= p.total { return p }
+        if at == 0 { fail .Garbled { doing: DOING_LIST, why: "it named no rows" } }
+        if s.config.route is .WebApi {
+            while p.rows.len() < p.total {
+                let more = web_playlist(mut s, uri, p.rows.len(), 1000)?
+                if more.rows.is_empty() { break }
+                for r in more.rows { p.rows.push(r.clone()) }
+            }
+            return p
+        }
+        while at < p.total {
+            asks.push(list_ask(uri, at, 1000))
+            at += 1000
+        }
+        let same = true
+        for body in ask_many(mut s, asks)? {
+            let q = read_list(uri, body)?
+            // Pages of two states of the list do not fit together.
+            if q.revision != p.revision || q.from != p.rows.len() { same = false }
+            if same { for r in q.rows { p.rows.push(r.clone()) } }
+        }
+        if same && p.rows.len() == p.total { return p }
+        Journal.note("the playlist changed while it was read; once more")
+    }
+    fail .Changed { what: "The playlist" }
+}
+
+/// The heads of many playlists at once, in the order asked.
+priv fn playlist_heads(mut s: Session, uris: Vec<Uri>) -> Vec<Result<Playlist, Error>> needs { World } {
+    let out: Vec<Result<Playlist, Error>> = []
+    let all: Result<Vec<Vec<u8>>, Error> = try ask_many(mut s, [list_ask(u, 0, 0) for u in uris])
+    match all {
+        .Ok(bodies) => for i in 0..uris.len() { out.push(try read_list(uris[i], bodies[i])) },
+        // One that is gone must not hide the others.
+        .Err(_) => for u in uris { out.push(try s.playlist(u, 0, 0)) },
+    }
+    out
+}
+
+/// A playlist of the person's library, saved or their own. `folder` is the path of the folder it is in.
+pub struct Shelf {
+    pub uri: Uri
+    pub name: str = ""
+    pub owner: str = ""
+    pub length: u64 = 0
+    pub folder: str = ""
+    /// The address of that folder, `Folder.uri`; "" outside of any.
+    pub inside: str = ""
+    /// When it came into the library; 0 when Spotify does not say.
+    pub added_ms: i64 = 0
+    pub covers: Vec<Cover> = []
+    pub public: bool = false
+    pub collaborative: bool = false
+    pub can_edit: bool = false
+    /// Which state of the playlist this tells of; may be empty.
+    pub revision: Vec<u8> = []
+}
+
+/// A folder of the library. Those inside others come after them.
+pub struct Folder {
+    /// "spotify:user:NAME:folder:ID"
+    pub uri: str
+    pub name: str
+    /// With the folders around it: "Outer/Inner".
+    pub path: str
+    /// The folder around it, "" for none.
+    pub inside: str
+    pub added_ms: i64
+    /// It stands before the playlist with this number in `Library.lists` (their count: at the end).
+    pub at: u64
+    /// How many playlists it holds, those of folders in it too.
+    pub length: u64
+}
+
+/// The playlists and folders of the library, in the person's own order.
+pub struct Library { pub lists: Vec<Shelf>, pub folders: Vec<Folder> }
+
+priv const DOING_LIBRARY: str = "reading your playlists"
+
+/// The list of the library's playlists itself: its rows are playlists and the marks of folders.
+priv fn root_path(s: Session) -> str {
+    let user = ""
+    std.enc.push_percent(mut user, s.account.user, .Component)
+    "/playlist/v2/user/$user/rootlist"
+}
+
+/// The whole library list, and for each of its rows what `MetaItem` says.
+priv fn root_list(mut s: Session) -> (Playlist, Vec<Vec<u8>>) needs { World } fails { Error } {
+    let nobody = Uri { kind: .Playlist, id: Id { hi: 0, lo: 0 } }
+    for _ in 0u64..4 {
+        let all = Playlist { uri: nobody }
+        let facts: Vec<Vec<u8>> = []
+        let same = true
+        while same {
+            let body = ask(mut s, Ask {
+                path: "${root_path(s)}?decorate=revision,attributes,length,owner,capabilities,status_code&from=${all.rows.len()}&length=500", doing: DOING_LIBRARY,
+            })?
+            let page = read_list(nobody, body)?
+            if all.revision.is_empty() {
+                all.revision = page.revision.clone()
+                all.total = page.total
+            }
+            same = page.revision == all.revision
+            for r in page.rows { all.rows.push(r.clone()) }
+            let contents = deep(body, [5], DOING_LIBRARY)?
+            for f in parts(contents, DOING_LIBRARY)? { if f.n == 4 { facts.push(owned(cut(contents, f))) } }
+            while facts.len() < all.rows.len() { facts.push([]) }
+            if page.rows.is_empty() || all.rows.len() >= all.total { break }
+        }
+        if same { return (all, facts) }
+    }
+    fail .Changed { what: "Your library" }
+}
+
+/// The playlists of the library, in the person's own order.
+pub fn Session.playlists(mut s: Session) -> Vec<Shelf> needs { World } fails { Error } { s.library()?.lists }
+
+/// The playlists with their folders. The Web API does not tell of folders.
+pub fn Session.library(mut s: Session) -> Library needs { World } fails { Error } {
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            if way is .WebApi { return Library { lists: web_playlists(mut s)?, folders: [] } }
+            return client_library(mut s)?
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}
+
+priv fn client_library(mut s: Session) -> Library needs { World } fails { Error } {
+    let (all, facts) = root_list(mut s)?
+    let out: Vec<Shelf> = []
+    let folders: Vec<Folder> = []
+    // The numbers of the open ones.
+    let open: Vec<u64> = []
+    for i in 0..all.rows.len() {
+        let u = all.rows[i].uri.clone()
+        if u.starts_with("spotify:start-group:") {
+            let bits = u.split(":")
+            let name = ""
+            std.enc.push_percent_decode_form_lossy(mut name, bits[bits.len() - 1])
+            let path = name.clone()
+            let inside = ""
+            if !open.is_empty() {
+                let o = open[open.len() - 1]
+                path = "${folders[o].path}/$name"
+                inside = folders[o].uri.clone()
+            }
+            open.push(folders.len())
+            folders.push(Folder { uri: folder_uri(s, group_of(u)), name, path, inside, added_ms: all.rows[i].added_ms, at: out.len(), length: 0 })
+        } else if u.starts_with("spotify:end-group:") {
+            if !open.is_empty() { open.truncate(open.len() - 1) }
+        } else {
+            let one = Shelf { uri: Uri.parse(u) ?? continue, public: all.rows[i].public, added_ms: all.rows[i].added_ms }
+            if !open.is_empty() {
+                one.folder = folders[open[open.len() - 1]].path.clone()
+                one.inside = folders[open[open.len() - 1]].uri.clone()
+            }
+            let status: i64 = 0
+            for q in parts(facts[i], DOING_LIBRARY)? {
+                let b = cut(facts[i], q)
+                if q.n == 1 { one.revision = owned(b) }
+                if q.n == 2 {
+                    one.name = words(deep(b, [1], DOING_LIBRARY)?)
+                    one.covers = list_covers(b)?
+                    for a in parts(b, DOING_LIBRARY)? { if a.n == 4 { one.collaborative = a.value != 0 } }
+                }
+                if q.n == 3 { one.length = q.value }
+                if q.n == 5 { one.owner = words(b) }
+                if q.n == 7 { for c in parts(b, DOING_LIBRARY)? { if c.n == 5 { one.can_edit = c.value != 0 } } }
+                if q.n == 9 { status = zigzag(q.value) }
+            }
+            if one.owner == s.account.user { one.can_edit = true }
+            // Gone, or hidden from this account.
+            if status == 0 || status == 200 {
+                out.push(move one)
+                for k in open { folders[k].length += 1 }
+            }
+        }
+    }
+    Library { lists: out, folders }
+}
+
+/// What people call themselves, in the order asked; their user name again when Spotify does not say.
+pub fn Session.people(mut s: Session, users: Vec<str>) -> Vec<str> needs { World } fails { Error } {
+    let once: Vec<str> = []
+    for u in users { if !once.contains(u) { once.push(u.clone()) } }
+    let asks: Vec<Ask> = []
+    for u in once {
+        let name = ""
+        std.enc.push_percent(mut name, u, .Component)
+        asks.push(Ask { path: "/user-profile-view/v3/profile/$name?playlist_limit=0&artist_limit=0", accept: "application/json", doing: "reading people's names" })
+    }
+    let bodies = try { ask_many(mut s, asks)? } catch { e => if e is .Http { .. } { [] } else { fail e } }
+    let out: Vec<str> = []
+    for u in users {
+        let name = u.clone()
+        for i in 0..bodies.len() {
+            if once[i] == u {
+                let v = std.json.Value.parse_bytes(bodies[i]) ?? .Null
+                let n = text_at(v, "name")
+                if !n.is_empty() { name = n }
+            }
+        }
+        out.push(move name)
+    }
+    out
+}
+
+pub struct Verse { pub ms: u64, pub words: str }
+
+pub struct Lyrics {
+    /// Whether the lines carry their times.
+    pub timed: bool
+    pub language: str
+    /// Who wrote them down; Spotify asks to name them.
+    pub source: str
+    pub lines: Vec<Verse>
+}
+
+/// The words of a song, `.None` when Spotify has none.
+pub fn Session.lyrics(mut s: Session, song: Uri) -> Option<Lyrics> needs { World } fails { Error } {
+    let doing = "reading the lyrics"
+    if !(song.kind is .Track) { return .None }
+    let body = try {
+        ask(mut s, Ask { path: "/color-lyrics/v2/track/${song.id.text()}", accept: "application/json", doing: doing.clone() })?
+    } catch {
+        Error.Http { status: 404, .. } => return .None,
+        e => fail e,
+    }
+    try {
+        let l = std.json.Cursor.new(body).field("lyrics")?
+        let out = Lyrics {
+            timed: l.str_or("syncType", "")? == "LINE_SYNCED", language: l.str_or("language", "")?,
+            source: l.str_or("providerDisplayName", "")?, lines: [],
+        }
+        let lines = l.field("lines")?
+        while lines.next_elem()? is .Some(x) {
+            out.lines.push(Verse { ms: std.num.parse_u64(x.str_or("startTimeMs", "0")?) ?? 0, words: x.str_or("words", "")? })
+        }
+        .Some(out)
+    } catch { std.json.Bad { .. } => fail .Garbled { doing: doing.clone(), why: "it is not the JSON we expected" } }
+}

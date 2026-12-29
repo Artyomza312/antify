@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Drop in a song and watch it. Every visual is one small text file you can change while it plays.">
+<title>Visuals</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%23111'/><path d='M4 9v2M7 5v6M10 7v4M13 4v7' stroke='%23ff4a26' stroke-width='1.4' stroke-linecap='round'/></svg>">
+<link rel="modulepreload" href="ear.js">
+<link rel="modulepreload" href="screen.js">
+<link rel="stylesheet" href="page.css">
+<canvas id="picture" aria-label="The visual"></canvas>
+
+<header class="ui" id="top">
+  <div><nav id="looks" aria-label="Visuals"></nav><p id="about"></p></div>
+  <button id="edit" aria-expanded="false" aria-controls="panel">Edit</button>
+</header>
+
+<main id="hello" class="ui">
+  <h1>Drop in a song.</h1>
+  <p>It stays on your computer: everything runs in this page.</p>
+  <div><button id="demo" class="strong">Play the demo</button> <button id="open">Choose a file</button></div>
+</main>
+
+<aside id="panel" class="ui" hidden aria-label="Edit the visual">
+  <div id="sliders"></div>
+  <div id="code"><pre id="numbers" aria-hidden="true"></pre><textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="The shader"></textarea></div>
+  <button id="problem" hidden></button>
+  <footer><button id="reset">Reset</button><button id="save">Save file</button><button id="cover">Colours from a picture</button></footer>
+</aside>
+
+<div id="bar" class="ui" hidden>
+  <button id="play" aria-label="Pause"><svg viewBox="0 0 16 16"><path id="playshape" d="M4 2.5h3v11H4zM9 2.5h3v11H9z"/></svg></button>
+  <span id="name"></span>
+  <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Place in the song">
+  <span id="clock">0:00</span>
+  <button id="open2" title="Another song">Song</button>
+  <button id="record" title="Record a clip">Record</button>
+  <button id="full" title="Full screen (F)">Full screen</button>
+</div>
+
+<p id="sorry" hidden></p>
+<input id="file" type="file" accept="audio/*,video/*,image/*,.wgsl" hidden>
+<script type="module" src="page.js"></script>
+</html>

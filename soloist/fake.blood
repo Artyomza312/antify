@@ -1,0 +1,278 @@
+/// Runs `Soloist` against the pretended one, one scene after another; `fake/test.sh` makes what it needs.
+/// `solofake SCENE FOLDER PORT`: exit 0 when everything was as it should be.
+namespace soloist.fake
+
+/// Spotify's download is one on this machine; everything else goes as it is.
+priv layer Near(move port: str): librespot.Web needs { librespot.Web } {
+    fn start(r: librespot.Request) -> u64 {
+        let q = librespot.Request { url: if r.url == soloist.DOWNLOAD { "http://127.0.0.1:$port/soloist.tar.gz" } else { r.url.clone() }, method: r.method.clone(), timeout_ms: r.timeout_ms, gentle: r.gentle }
+        librespot.Web.start(q)
+    }
+    ..
+}
+
+/// Spotify is on this machine too, and Soloist stays where it is.
+priv layer Bridge(port: u64): librespot.Web needs { librespot.Web } {
+    fn start(r: librespot.Request) -> u64 { provide { librespot.Web.Local(port) } { librespot.Web.start(r) } }
+    fn talk(url: str) -> u64 { if url.starts_with("ws://") { librespot.Web.talk(url) } else { provide { librespot.Web.Local(port) } { librespot.Web.talk(url) } } }
+    ..
+}
+
+@derive(Show)
+priv struct Wrong { what: str, state: str }
+
+/// Turns until `done` says yes. Everything heard goes onto the end of `all`.
+priv fn until(mut s: soloist.Soloist, mut all: Vec<soloist.Event>, what: str, ms: u64, done: |soloist.Soloist, Vec<soloist.Event>| -> bool) needs { soloist.World } fails { Wrong } {
+    for _ in 0..ms / 20 {
+        for e in s.turn() { all.push(e.clone()) }
+        if done(s, all) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Wrong { what: what.clone(), state: "${s.state()}" }
+}
+priv fn must(yes: bool, what: str, s: soloist.Soloist) fails { Wrong } { if !yes { fail Wrong { what: what.clone(), state: "${s.state()}" } } }
+
+priv fn ready(mut s: soloist.Soloist, mut all: Vec<soloist.Event>) needs { soloist.World } fails { Wrong } {
+    until(mut s, mut all, "ready", 15_000, { s, _ => s.state() == .Ready { account: "someone" } })?
+}
+priv fn heard(at: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$at/s/data/heard") ?? "" }
+
+priv fn play_scene(scene: str, at: str) needs { soloist.World, std.sys.Stdio } fails { Wrong, soloist.Trouble, std.sys.IoError } {
+    let s = soloist.Soloist.new(soloist.Config { folder: "$at/s", cache: "$at/c", rest_after_ms: if scene == "rest" || scene == "renew" { 800 } else { 60_000 }, entry: "Blood music test", testing: true })
+    let all: Vec<soloist.Event> = []
+    let data = "$at/s/data"
+    if scene == "real" {
+        // Spotify's own program, unpacked, looked at and given a made-up key, but not started.
+        let day = soloist.install("$at/s", std.sys.Fs.read("$at/real.tar.gz")?, true)?
+        std.sys.Fs.create_dir_mode(data, 448)?
+        soloist.give_key("$at/s/program/soloist", data, "secret-key-42")?
+        // It keeps the key enciphered: 13 letters make 32 bytes, 16 would make 48.
+        must(day > 20_000 && std.sys.Fs.read("$data/credentials/api_key")?.len() == 32, "Spotify's own", s)?
+        return
+    }
+    if scene == "key" {
+        s.start()
+        until(mut s, mut all, "asks for a key", 500, { s, _ => s.state() == .NeedsKey })?
+        must(!std.sys.Fs.exists("$at/s")?, "nothing on the disk yet", s)?
+        must(!s.take_key("two words")? && !s.take_key("  ")?, "no key at all", s)?
+        must(s.take_key(" secret-key-42 \n")? && s.has_key(), "keeps it", s)?
+        until(mut s, mut all, "starts by itself", 15_000, { s, _ => s.state() == .Starting })?
+        s.forget()
+        must(!s.has_key() && !std.sys.Fs.exists("$at/s")? && s.pid() is .None && s.wait_ms() > 60_000, "all gone", s)?
+        return
+    }
+    must(s.take_key("secret-key-42")?, "keeps the key", s)?
+    s.start()
+    if scene == "download" {
+        until(mut s, mut all, "progress", 9000, { s, _ => if s.state() is .Fetching { done, total } { done > 0 && total > done } else { false } })?
+        until(mut s, mut all, "waits to be chosen", 15_000, { s, _ => s.state() == .Unpaired })?
+        must(s.expires() * 86_400 > std.time.wall_ns() / 1_000_000_000, "knows its last day", s)?
+        let args = std.sys.Fs.read_text("$data/args") ?? ""
+        must(!args.contains("secret-key-42") && args.contains("bloodify"), "no key among the arguments", s)?
+        must((std.sys.Fs.read_text("$data/credentials/api_key") ?? "") == "secret-key-42", "handed over", s)?
+        must((std.sys.Fs.stat("$data/credentials/api_key")?.mode & 0o77) == 0, "for our eyes only", s)?
+        std.sys.Fs.write("$data/choose", [])?
+        ready(mut s, mut all)?
+        must(s.device() == "abc123", "its id", s)?
+        s.stop()
+        must(s.pid() is .None && !std.sys.Fs.exists("$data/credentials/api_key")? && std.sys.Fs.exists("$data/paired")?, "stopped", s)?
+        // The second time there is nothing to fetch and nobody to ask.
+        all = []
+        s.start()
+        ready(mut s, mut all)?
+        for e in all { must(!(e is .State(.Fetching { .. })) && !(e is .State(.Unpaired)), "straight on", s)? }
+    } else if scene == "play" {
+        s.volume(77)
+        s.play("spotify:playlist:p")
+        ready(mut s, mut all)?
+        until(mut s, mut all, "plays", 3000, { s, _ => s.now().status == .Playing })?
+        let n = s.now()
+        must(n.uri == "spotify:track:first" && n.name == "Söng \"1\"" && n.by == "A, B" && n.album == "Album" && n.cover == "https://i/l" && n.ms == 210_000, "the song", s)?
+        must(n.context == "spotify:playlist:p" && n.quality == "lossless" && n.bits == 24 && n.active && n.volume == 77, "the rest", s)?
+        must(n.place(n.since_ms + 1500) == n.at_ms + 1500 && n.place(n.since_ms + 999_999) == 210_000 && n.place(0) == n.at_ms, "its place", s)?
+        s.seek(60_000)
+        until(mut s, mut all, "seeks", 2000, { s, _ => s.now().at_ms == 60_000 })?
+        s.pause()
+        until(mut s, mut all, "pauses", 2000, { s, _ => s.now().status == .Paused && s.now().speed == 0.0 })?
+        s.ask_queue()
+        until(mut s, mut all, "queue", 2000, { _, all => all.any({ e => if e is .Queue(q) { q.len() == 2 && q[0].queued && q[0].name == "Next" && !q[1].queued && q[1].uri == "spotify:track:c" } else { false } }) })?
+        s.queue("spotify:album:x")
+        until(mut s, mut all, "refuses", 2000, { _, all => all.any({ e => if e is .Refused(w) { w == "not a track" } else { false } }) })?
+        s.repeat(.One)
+        s.repeat(.All)
+        s.shuffle(true)
+        s.next()
+        s.previous()
+        s.activate()
+        s.resume()
+        s.play("spotify:collection:tracks")
+        s.play("spotify:user:me:collection")
+        until(mut s, mut all, "plays again", 2000, { s, _ => s.now().context == "spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ" })?
+        std.sys.Clock.sleep(std.time.millis(200))
+        let want = "{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":false}\n{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":true}\n{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":false}\n{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":true}\n{\"type\":\"command\",\"command\":\"set_shuffle\",\"enabled\":true}\n{\"type\":\"command\",\"command\":\"skip_next\"}\n{\"type\":\"command\",\"command\":\"skip_prev\"}\n{\"type\":\"command\",\"command\":\"activate\"}\n{\"type\":\"command\",\"command\":\"play\"}\n"
+        must(heard(at).contains(want), "the words", s)?
+        std.sys.Fs.write("$data/leave", [])?
+        until(mut s, mut all, "the pairing was ended", 15_000, { s, _ => s.state() == .Unpaired })?
+    } else if scene == "crash" {
+        ready(mut s, mut all)?
+        let first = s.pid()
+        s.play("spotify:track:crash-now")
+        until(mut s, mut all, "again", 3000, { s, _ => s.state() == .Again { in_s: 2 } })?
+        ready(mut s, mut all)?
+        must(s.pid() != first, "a new one", s)?
+    } else if scene == "broken" {
+        until(mut s, mut all, "gives up", 60_000, { s, _ => s.state() == .Failed(.Crashes { why: "code 1" }) })?
+        must(all.filter({ e => e is .State(.Again { .. }) }).len() == 3, "three more times", s)?
+        must(s.pid() is .None && s.wait_ms() > 60_000, "at rest", s)?
+    } else if scene == "badkey" {
+        until(mut s, mut all, "the key", 20_000, { s, _ => s.state() == .Failed(.KeyRefused) })?
+        must(s.pid() is .None, "stopped", s)?
+    } else if scene == "passing" {
+        ready(mut s, mut all)?
+        must(all.any({ e => e is .State(.Again { .. }) }), "tried twice", s)?
+    } else if scene == "denied" {
+        until(mut s, mut all, "denied", 20_000, { s, _ => s.state() == .Failed(.Denied) })?
+        must(s.pid() is .None, "stopped", s)?
+    } else if scene == "expired" {
+        until(mut s, mut all, "expired", 20_000, { s, _ => s.state() == .Failed(.Expired) })?
+        must(all.any({ e => e is .State(.Fetching { .. }) }), "looked for a newer one", s)?
+    } else if scene == "rest" {
+        ready(mut s, mut all)?
+        s.play("spotify:track:one")
+        until(mut s, mut all, "plays", 2000, { s, _ => s.now().status == .Playing })?
+        for _ in 0u64..75 {
+            let _ = s.turn()
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        must(s.pid() is .Some(_), "no rest while it plays", s)?
+        s.pause()
+        until(mut s, mut all, "rests", 5000, { s, _ => s.state() == .Resting && s.pid() is .None })?
+        must(s.now().uri == "spotify:track:one" && s.now().status == .Idle, "remembers the song", s)?
+        s.play("spotify:track:two")
+        until(mut s, mut all, "wakes", 9000, { s, _ => s.now().uri == "spotify:track:two" && s.now().status == .Playing })?
+    } else if scene == "renew" {
+        ready(mut s, mut all)?
+        let was = s.expires()
+        until(mut s, mut all, "renews", 9000, { s, _ => s.expires() > was + 60 })?
+        for e in all { must(!(e is .State(.Fetching { .. })), "quietly", s)? }
+        until(mut s, mut all, "rests", 3000, { s, _ => s.state() == .Resting })?
+        s.wake()
+        ready(mut s, mut all)?
+    } else if scene == "unsigned" || scene == "offline" {
+        until(mut s, mut all, "fails", 20_000, { s, _ => s.state() is .Failed(_) })?
+        std.sys.Stdio.eprintln("${s.state()}")
+        must(!std.sys.Fs.exists("$at/s/program")? && !std.sys.Fs.exists("$at/s/new")?, "leaves nothing", s)?
+    } else if scene == "hold" {
+        // The one that is killed: its child must not live on.
+        ready(mut s, mut all)?
+        std.sys.Stdio.eprintln("${s.pid() ?? 0}")
+        std.sys.Clock.sleep(std.time.millis(20_000))
+    }
+    s.stop()
+}
+
+/// A list from a row, by a real session through the pretended Spotify and on to the pretended Soloist.
+priv fn row_scene(at: str) needs { soloist.World, librespot.World, std.sys.Env } fails { Wrong, soloist.Trouble, std.sys.IoError, librespot.Error } {
+    let session = try { librespot.Session.open(librespot.Config { access_point_key: std.sys.Env.var("FAKE_KEY") ?? "" })? } catch { e => fail Wrong { what: e.message(), state: "the session" } }
+    defer librespot.Session.close(move session)
+    session.listen()
+    for _ in 0u64..200 {
+        let _ = session.events()
+        if session.is_live() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let s = soloist.Soloist.new(soloist.Config { folder: "$at/s", cache: "$at/c", entry: "Blood music test", testing: true })
+    let all: Vec<soloist.Event> = []
+    let manner = std.sys.Env.var("SOLO") ?? ""
+    must(s.take_key("secret-key-42")?, "keeps the key", s)?
+    std.sys.Fs.write("$at/s/debug", [])?
+    s.start()
+    ready(mut s, mut all)?
+    let songs: Vec<str> = ["spotify:track:first", "spotify:track:b", "spotify:track:c", "spotify:track:d"]
+    for list in ["spotify:playlist:p", librespot.LIKED_SONGS.clone(), ""] {
+        all = []
+        let row = soloist.Row { list: list.clone(), songs: songs.clone(), index: 2, at_ms: 30_000 }
+        s.expect(row)
+        soloist.play_from(mut session, s.device(), row)?
+        let gone = false
+        for _ in 0u64..1000 {
+            for e in s.turn() {
+                all.push(e.clone())
+                if e is .Missed(r) {
+                    gone = true
+                    must(r.list.is_empty() && r.song() == "spotify:track:c" && r.at_ms == 30_000, "the same row again", s)?
+                    s.expect(r)
+                    soloist.play_from(mut session, s.device(), r)?
+                }
+            }
+            if s.now().uri == "spotify:track:c" && s.now().at_ms == 30_000 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let n = s.now()
+        must(n.uri == "spotify:track:c" && n.at_ms == 30_000 && n.status == .Playing, "the row of ${if list.is_empty() { "a plain list" } else { list.clone() }}", s)?
+        must(gone == (!list.is_empty() && manner != ""), "goes the long way only if it must", s)?
+        let only = all.any({ e => e is .Refused(_) })
+        must(only == (manner == "nothing"), "says when it is one song only", s)?
+        if manner == "" && list == librespot.LIKED_SONGS { must(n.context == "spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ", "Liked Songs", s)? }
+        // A song of its own in between, so that the next one is new; and nothing comes after it by itself.
+        s.play("spotify:track:other")
+        until(mut s, mut all, "another", 3000, { s, _ => s.now().uri == "spotify:track:other" })?
+    }
+    // It could not be sent at all.
+    all = []
+    s.expect(soloist.Row { list: "spotify:album:a", songs: songs.clone(), index: 1 })
+    s.missed("HTTP 404")
+    until(mut s, mut all, "goes on at once", 500, { _, all => all.any({ e => if e is .Missed(r) { r.list.is_empty() } else { false } }) })?
+    // The person was faster.
+    s.expect(soloist.Row { list: "spotify:album:a", songs: songs.clone(), index: 1 })
+    s.pause()
+    all = []
+    for _ in 0u64..250 {
+        for e in s.turn() { all.push(e.clone()) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    must(!all.any({ e => e is .Missed(_) }) && s.now().status == .Paused, "their word is the last", s)?
+    s.stop()
+    let told = std.sys.Fs.read_text("$at/s/debug.log") ?? ""
+    must(told.contains("play of a playlist") && (told.contains("the row plays") || manner == "nothing") && !told.contains("someone") && !told.contains("track:") && !told.contains("secret") && !told.contains("ng \""), "the log", s)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        provide { soloist.Mac, librespot.MacCalls, librespot.Web.Mac, librespot.Journal.Stderr(std.sys.Env.var("NOTES") is .Some(_)) } {
+            if args[0] == "row" {
+                let port = std.num.parse_u64(args[2]) ?? 0
+                return provide { Bridge(port), librespot.Vault.Mac("Blood music test", true), librespot.Disk.Mac("", 0) } {
+                    // The sign-in must be kept by the program that reads it.
+                    if args[1] == "login" { return librespot.spot.run(["login", "--no-browser"], librespot.Config { access_point_key: std.sys.Env.var("FAKE_KEY") ?? "" }) }
+                    try {
+                        row_scene(args[1])?
+                        std.sys.Stdio.eprintln("good")
+                        0
+                    } catch {
+                        Wrong { what, state } => {
+                            std.sys.Stdio.eprintln("$what: $state")
+                            1
+                        },
+                        _ => 3,
+                    }
+                }
+            }
+            provide { Near(args[2].clone()) } {
+                try {
+                    play_scene(args[0], args[1])?
+                    std.sys.Stdio.eprintln("good")
+                    0
+                } catch {
+                    Wrong { what, state } => {
+                        std.sys.Stdio.eprintln("$what: $state")
+                        1
+                    },
+                    _ => 3,
+                }
+            }
+        }
+    }
+}

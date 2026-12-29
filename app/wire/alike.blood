@@ -1,0 +1,289 @@
+/// One end of a line: what the other end knows, so that only what changed is told.
+namespace bloodify.wire
+
+/// The queue as both ends know it, its songs by our numbers.
+struct Line { playing: u64 = 0, ready: Option<(u64, u64)> = .None, song: Option<u32> = .None, queue: bloodify.Queue = bloodify.Queue {} }
+
+pub struct End {
+    /// Which state of the queue the other end has; 0 when that isn't known.
+    priv is: u64 = 0
+    priv line: Line = Line {}
+    priv going: Option<Going> = .None
+    priv loud: Option<Loud> = .None
+    priv tone: Option<Tone> = .None
+    /// Songs go by the engine's numbers. The engine keeps which of them the page knows already.
+    priv told: Set<u32> = Set.new()
+    /// The page keeps them as its own numbers, and its own as the engine's.
+    priv theirs: Map<u32, u32> = Map.new()
+    priv ours: Map<u32, u32> = Map.new()
+    priv count: u64 = 0
+    priv id: u64
+    priv page: bool
+}
+
+/// The engine's end of the line `id`, or the page's.
+pub fn End.engine(id: u64) -> End { End { id: id * 2, page: false } }
+pub fn End.page(id: u64) -> End { End { id: id * 2 + 1, page: true } }
+/// A song that only the page knows is told by the page's number with this added.
+priv const OWN: u32 = 0x8000_0000
+
+fn going_of(s: bloodify.State) -> Going { Going { playing: s.playing, on: s.play.on, loading: s.play.loading, trouble: s.play.trouble.clone(), at_ms: if s.playing == 0 { s.play.at_ms } else { 0 } } }
+fn loud_of(s: bloodify.State) -> Loud { Loud { volume: s.volume, muted: s.muted } }
+fn tone_of(s: bloodify.State) -> Tone { Tone { on: s.eq_on, preset: s.preset, preamp: s.eq.preamp, bands: [b for b in s.eq.bands] } }
+
+/// The number for the other end, and the song itself when it can't know it.
+fn End.name(mut e: End, songs: bloodify.Songs, n: u32, mut out: Vec<Named>) -> u32 {
+    if e.page {
+        if e.ours.get_cloned(n) is .Some(k) { return k }
+        let k = n + OWN
+        if e.told.insert(n) { out.push(Named { n: k, song: songs.get(n).to_owned() }) }
+        return k
+    }
+    if e.told.insert(n) { out.push(Named { n, song: songs.get(n).to_owned() }) }
+    n
+}
+/// Puts the songs that are told into our table.
+pub fn End.learn(mut e: End, mut songs: bloodify.Songs, names: Vec<Named>) { for x in names { e.pair(x.n, songs.put(x.song.clone())) } }
+fn End.pair(mut e: End, theirs: u32, ours: u32) {
+    e.theirs.insert(theirs, ours)
+    if e.page { e.ours.insert(ours, theirs) }
+}
+fn End.read(e: End, n: u32) -> Option<u32> { if e.page || n >= OWN { e.theirs.get_cloned(n) } else { .Some(n) } }
+
+priv fn songs_of(n: bloodify.News) -> Vec<bloodify.Song> {
+    match n { .Songs(xs) => xs.clone(), .List { songs, .. } | .More { songs, .. } | .Found { songs, .. } => songs.clone(), _ => [] }
+}
+/// The engine's numbers of the songs in some news, once it has put them in its table.
+pub fn numbers(songs: bloodify.Songs, n: bloodify.News) -> Vec<u32> { [songs.find(x.uri) ?? OWN for x in songs_of(n)] }
+/// The page has put the songs of some news in its table and learns how the engine calls them; at the engine: that the page knows them.
+pub fn End.numbered(mut e: End, songs: bloodify.Songs, n: bloodify.News, numbers: Vec<u32>) {
+    if !e.page {
+        for k in numbers { let _ = e.told.insert(k) }
+        return
+    }
+    let xs = songs_of(n)
+    for i in 0..std.num.min(xs.len(), numbers.len()) { if numbers[i] != OWN && songs.find(xs[i].uri) is .Some(k) { e.pair(numbers[i], k) } }
+}
+
+fn cut_entries(a: Vec<bloodify.Entry>, b: Vec<bloodify.Entry>) -> (u64, u64) {
+    let most = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    while head < most && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < most - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    (head, tail)
+}
+fn cut_songs(a: Vec<u32>, b: Vec<u32>) -> (u64, u64) {
+    let most = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    while head < most && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < most - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    (head, tail)
+}
+
+fn same_line(a: Line, s: bloodify.State) -> bool {
+    a.playing == s.playing && a.ready == s.ready && a.song == s.play.song && same_queue(a.queue, s.queue)
+}
+fn same_queue(p: bloodify.Queue, q: bloodify.Queue) -> bool {
+    p.now == q.now && p.key == q.key && p.seed == q.seed && p.shuffle == q.shuffle && p.repeat == q.repeat && p.from == q.from && p.from_name == q.from_name
+        && p.mine == q.mine && p.rest == q.rest && p.past == q.past && p.context == q.context
+}
+
+fn End.entries(mut e: End, songs: bloodify.Songs, a: Vec<bloodify.Entry>, b: Vec<bloodify.Entry>, mut names: Vec<Named>) -> CutEntries {
+    let (head, tail) = cut_entries(a, b)
+    let mid: Vec<bloodify.Entry> = []
+    for i in head..b.len() - tail { mid.push(bloodify.Entry { song: e.name(songs, b[i].song, mut names), ..b[i] }) }
+    CutEntries { head, tail, mid }
+}
+
+/// What the other end doesn't know yet of what plays.
+pub fn End.tell(mut e: End, s: bloodify.State) -> Told {
+    let out = Told {}
+    if e.is == 0 || !same_line(e.line, s) {
+        if e.is == 0 { e.line = Line {} }
+        let names: Vec<Named> = []
+        let songs = s.lib.songs
+        let was = e.line.queue.clone()
+        let q = s.queue.clone()
+        let now: Option<bloodify.Entry> = if q.now is .Some(x) { .Some(bloodify.Entry { song: e.name(songs, x.song, mut names), ..x }) } else { .None }
+        let song: Option<u32> = if s.play.song is .Some(n) { .Some(e.name(songs, n, mut names)) } else { .None }
+        let mine = e.entries(songs, was.mine, q.mine, mut names)
+        let rest = e.entries(songs, was.rest, q.rest, mut names)
+        let past = e.entries(songs, was.past, q.past, mut names)
+        let (head, tail) = cut_songs(was.context, q.context)
+        let mid: Vec<u32> = []
+        for i in head..q.context.len() - tail { mid.push(e.name(songs, q.context[i], mut names)) }
+        e.count += 1
+        let is = (e.id << 32) | e.count
+        out.line = .Some(LineTold {
+            was: e.is, is, names, playing: s.playing, ready: s.ready, song, now, mine, rest, past, context: CutSongs { head, tail, mid }, from: q.from.clone(), from_name: q.from_name.clone(),
+            shuffle: q.shuffle, repeat: q.repeat, key: q.key, seed: q.seed,
+        })
+        e.is = is
+        e.line = Line { playing: s.playing, ready: s.ready, song: s.play.song, queue: q.clone() }
+    }
+    let going = going_of(s)
+    if e.going != .Some(going.clone()) {
+        out.going = .Some(going.clone())
+        e.going = .Some(going)
+    }
+    let loud = loud_of(s)
+    if e.loud != .Some(loud.clone()) {
+        out.loud = .Some(loud.clone())
+        e.loud = .Some(loud)
+    }
+    let tone = tone_of(s)
+    if e.tone != .Some(tone.clone()) {
+        out.tone = .Some(tone.clone())
+        e.tone = .Some(tone)
+    }
+    out
+}
+
+fn End.their_entry(e: End, x: bloodify.Entry) -> Option<bloodify.Entry> { if e.read(x.song) is .Some(song) { .Some(bloodify.Entry { song, ..x }) } else { .None } }
+
+fn End.their_entries(e: End, a: Vec<bloodify.Entry>, c: CutEntries) -> Option<Vec<bloodify.Entry>> {
+    if c.head + c.tail > a.len() { return .None }
+    let out: Vec<bloodify.Entry> = Vec.with_capacity(c.head + c.mid.len() + c.tail)
+    for i in 0..c.head { out.push(a[i]) }
+    for x in c.mid { out.push(e.their_entry(x) ?? return .None) }
+    for i in a.len() - c.tail..a.len() { out.push(a[i]) }
+    .Some(out)
+}
+
+/// The queue that is told, by our numbers; none when it builds on another one than the last we know of.
+fn End.read_line(mut e: End, mut songs: bloodify.Songs, t: LineTold) -> Option<Line> {
+    e.learn(mut songs, t.names)
+    if t.was != 0 && t.was != e.is { return .None }
+    let was = if t.was == 0 { bloodify.Queue {} } else { e.line.queue.clone() }
+    let context: Vec<u32> = []
+    if t.context.head + t.context.tail > was.context.len() { return .None }
+    for i in 0..t.context.head { context.push(was.context[i]) }
+    for n in t.context.mid { context.push(e.read(n) ?? return .None) }
+    for i in was.context.len() - t.context.tail..was.context.len() { context.push(was.context[i]) }
+    let now: Option<bloodify.Entry> = if t.now is .Some(x) { .Some(e.their_entry(x) ?? return .None) } else { .None }
+    let song: Option<u32> = if t.song is .Some(n) { .Some(e.read(n) ?? return .None) } else { .None }
+    .Some(Line { playing: t.playing, ready: t.ready, song, queue: bloodify.Queue {
+        now, mine: e.their_entries(was.mine, t.mine) ?? return .None, rest: e.their_entries(was.rest, t.rest) ?? return .None, past: e.their_entries(was.past, t.past) ?? return .None,
+        from: t.from.clone(), from_name: t.from_name.clone(), context, shuffle: t.shuffle, repeat: t.repeat, key: t.key, seed: t.seed,
+    } })
+}
+
+/// What `End.hear` made of it.
+@derive(Eq)
+pub enum Heard {
+    /// The queue was built on one that is no more: nothing of it was taken.
+    Stale
+    Taken { song: bool, loud: bool, tone: bool }
+}
+
+/// Puts what the other end told into the state.
+pub fn End.hear(mut e: End, mut s: bloodify.State, t: Told) -> Heard {
+    let song = false
+    if t.line is .Some(l) {
+        let .Some(new) = e.read_line(mut s.lib.songs, l) else { return .Stale }
+        song = s.playing != new.playing || s.play.song != new.song
+        s.playing = new.playing
+        s.ready = new.ready
+        s.play.song = new.song
+        s.queue = new.queue.clone()
+        e.line = new
+        e.is = l.is
+        s.stirs += 1
+    }
+    if t.going is .Some(g) && g.playing == s.playing {
+        s.play.on = g.on
+        s.play.loading = g.loading
+        s.play.trouble = g.trouble.clone()
+        if g.playing == 0 { s.play.at_ms = g.at_ms }
+        e.going = .Some(g.clone())
+        s.stirs += 1
+    }
+    if t.loud is .Some(l) {
+        s.volume = std.f32.clamp(l.volume, 0.0, 1.0)
+        s.muted = l.muted
+        e.loud = .Some(l.clone())
+        s.stirs += 1
+    }
+    if t.tone is .Some(x) && x.bands.len() == 10 {
+        s.eq_on = x.on
+        s.preset = x.preset
+        s.eq.preamp = x.preamp
+        for i in 0u64..10 { s.eq.bands[i] = x.bands[i] }
+        e.tone = .Some(x.clone())
+        s.stirs += 1
+    }
+    .Taken { song, loud: t.loud is .Some(_), tone: t.tone is .Some(_) }
+}
+
+/// The other end has to be told the whole queue again.
+pub fn End.lost(mut e: End) { e.is = 0 }
+
+/// A change by the other end's numbers, with the songs it can't know told along.
+pub fn End.tell_edit(mut e: End, songs: bloodify.Songs, x: bloodify.Edit, mut out: Vec<Named>) -> bloodify.Edit {
+    match x {
+        .Add { list, rows, before } => .Add { list: list.clone(), rows: [bloodify.Row { song: e.name(songs, r.song, mut out), mark: r.mark.clone(), added_ms: r.added_ms } for r in rows], before: before.clone() }
+        .Drop { list, songs: gone } => .Drop { list: list.clone(), songs: [e.name(songs, n, mut out) for n in gone] }
+        .All(es) => .All([e.tell_edit(songs, y, mut out) for y in es])
+        y => y.clone()
+    }
+}
+/// The change by our numbers.
+pub fn End.read_edit(e: End, x: bloodify.Edit) -> Option<bloodify.Edit> {
+    match x {
+        .Add { list, rows, before } => {
+            let out: Vec<bloodify.Row> = []
+            for r in rows { out.push(bloodify.Row { song: e.read(r.song) ?? return .None, mark: r.mark.clone(), added_ms: r.added_ms }) }
+            .Some(.Add { list: list.clone(), rows: out, before: before.clone() })
+        }
+        .Drop { list, songs } => {
+            let out: Vec<u32> = []
+            for n in songs { out.push(e.read(n) ?? return .None) }
+            .Some(.Drop { list: list.clone(), songs: out })
+        }
+        .All(es) => {
+            let out: Vec<bloodify.Edit> = []
+            for y in es { out.push(e.read_edit(y) ?? return .None) }
+            .Some(.All(out))
+        }
+        y => .Some(y.clone())
+    }
+}
+
+/// A list as news, its rows naming the songs that go along.
+pub fn list_news(s: bloodify.State, uri: str) -> Option<bloodify.News> {
+    let .Some(l) = s.lib.list(uri) else { return .None }
+    let at: Map<u32, u32> = Map.new()
+    let songs: Vec<bloodify.Song> = []
+    let rows: Vec<bloodify.Row> = Vec.with_capacity(l.rows.len())
+    for r in l.rows {
+        let n = at.get_cloned(r.song) ?? {
+            let k = songs.len().to_u32()
+            songs.push(s.lib.songs.get(r.song).to_owned())
+            at.insert(r.song, k)
+            k
+        }
+        rows.push(bloodify.Row { song: n, mark: r.mark.clone(), added_ms: r.added_ms })
+    }
+    .Some(.List { list: bloodify.List { rows, ..l.to_owned() }, songs })
+}
+
+/// What a page shows of itself, to be found again. The queue is the engine's.
+pub fn kept_of(mut s: bloodify.State) -> str {
+    let queue = std.mem.replace(mut s.queue, bloodify.Queue {})
+    let text = std.json.encode(s.saved())
+    s.queue = queue
+    text
+}
+/// Puts a page's own things into a state and leaves what plays alone.
+pub fn restore_kept(mut s: bloodify.State, text: str) {
+    let .Some(k) = (try std.json.decode<bloodify.Saved>(text)).ok() else { return }
+    let eq: Vec<f64> = [s.eq.preamp]
+    for b in s.eq.bands { eq.push(b) }
+    let folders = s.folders.clone()
+    // `restore` only adds: what is sorted no more and sliders that were put back have to go first.
+    s.sorts = Map.new()
+    s.looks.set = Map.new()
+    s.restore(bloodify.Saved { taper: 1, volume: s.volume.to_f64(), eq, eq_on: s.eq_on, preset: s.preset, shuffle: s.queue.shuffle, repeat: match s.queue.repeat { .Off => 0, .All => 1, .One => 2 }, folders, context: [], now: "", mine: [], songs: [], ..k })
+}

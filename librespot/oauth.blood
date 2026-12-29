@@ -1,0 +1,193 @@
+/// Signing in on Spotify's own page: OAuth with PKCE, and a page on this Mac that the browser returns to.
+namespace librespot
+
+/// A sign-in under way. Show `url` in the browser, then `wait`.
+pub linear struct BrowserLogin {
+    priv listener: std.os.Fd
+    priv poll: std.sys.Poller
+    priv port: u16
+    priv state: str
+    priv verifier: std.Redacted<str>
+    priv client: str
+    pub url: str
+}
+
+/// Takes the port the browser will return to, before anyone sees a page.
+pub fn BrowserLogin.begin() -> BrowserLogin needs { std.sys.Net, std.sys.Poll, std.sys.Random, Journal } fails { Error } {
+    // Only "streaming" is asked for. The page is always shown, so nobody signs in by accident.
+    begin_login(CLIENT_ID, [8898, 5588, 8899], "streaming", true)?
+}
+
+/// The same for the person's own Spotify app, whose Client ID they give; end it with `Session.take_app`.
+pub fn BrowserLogin.for_app(client: str) -> BrowserLogin needs { std.sys.Net, std.sys.Poll, std.sys.Random, Journal } fails { Error } {
+    if !is_client_id(client) { fail .Refused { why: "a Client ID is 32 digits and letters from a to f" } }
+    begin_login(client, [APP_PORT], APP_SCOPES, false)?
+}
+
+priv fn begin_login(client: str, ports: Vec<u16>, scopes: str, ask_always: bool) -> BrowserLogin needs { std.sys.Net, std.sys.Poll, std.sys.Random, Journal } fails { Error } {
+    let verifier = std.enc.base64_str(random(48)?, .UrlNoPad)
+    let state = std.enc.base64_str(random(18)?, .UrlNoPad)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let why = ""
+    for port in ports {
+        let got: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?)
+        } catch { e => {
+            why = e.kind.message()
+            .None
+        } }
+        if move got is .Some(listener) {
+            let poll: std.sys.Poller = try {
+                let p = std.sys.Poll.open()?
+                std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: WAITING_TOKEN }, std.sys.Interest.of(.Readable))?
+                p
+            } catch { e => {
+                std.sys.Net.close_quiet(move listener)
+                fail net_error("waiting for the browser", e)
+            } }
+            Journal.note("waiting for the browser on port $port")
+            let wants = ""
+            std.enc.push_percent(mut wants, scopes, .Component)
+            let url = "https://accounts.spotify.com/authorize?client_id=$client&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A$port%2Flogin&code_challenge_method=S256&code_challenge=$challenge&state=$state&scope=$wants${if ask_always { "&show_dialog=true" } else { "" }}"
+            return BrowserLogin { listener, poll, port, state, verifier: std.Redacted.new(move verifier), client: client.clone(), url }
+        }
+    }
+    fail .System { doing: "waiting for the browser", why: "port ${std.text.join(["$p" for p in ports], ", ")} is in use ($why)" }
+}
+
+pub fn BrowserLogin.cancel(move b: BrowserLogin) needs { std.sys.Net, std.sys.Poll } {
+    let BrowserLogin { listener, poll, .. } = move b
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Waits for the person to finish in the browser, then fetches the token that `Session.first` takes.
+pub fn BrowserLogin.wait(move b: BrowserLogin, minutes: u64 = 10) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Web, Journal } fails { Error } {
+    let t = finish_login(move b, minutes)?
+    t.access.clone()
+}
+
+/// What a sign-in or a renewal brings. `refresh` is empty when nothing new came.
+priv struct Passes { priv access: str, priv refresh: str, priv lasts: u64 }
+
+priv fn finish_login(move b: BrowserLogin, minutes: u64) -> Passes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Web, Journal } fails { Error } {
+    let code: Result<str, Error> = try await_code(mut b, std.sys.Clock.now() + minutes * 60 * SECOND)
+    let form = "client_id=${b.client}&grant_type=authorization_code&redirect_uri=http%3A%2F%2F127.0.0.1%3A${b.port}%2Flogin&code_verifier=${b.verifier.expose()}&code="
+    b.cancel()
+    std.enc.push_percent(mut form, code?, .Component)
+    token_request(form, "changing the browser's code for a token")?
+}
+
+/// What a request to our page says.
+priv enum Return { Code(str), Declined(str), Other }
+
+priv fn read_return(line: str, state: str) -> Return {
+    let bits = line.split(" ")
+    if bits.len() < 2 || !bits[1].starts_with("/login?") { return .Other }
+    let query = bits[1][7..].clone()
+    let code = ""
+    let error = ""
+    let same = false
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq == pair.len() { continue }
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut value, pair[eq + 1..])
+        if pair[0..eq] == "code" { code = value.clone() }
+        if pair[0..eq] == "error" { error = value.clone() }
+        if pair[0..eq] == "state" { same = value == state }
+    }
+    // Another state is an old tab, or someone else's page.
+    if !same { return .Other }
+    if !error.is_empty() { return .Declined(error) }
+    if code.is_empty() { .Other } else { .Code(code) }
+}
+
+priv fn await_code(mut b: BrowserLogin, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } fails { Error } {
+    let doing = "waiting for the browser"
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Refused { why: "nobody finished it in the browser in time" } }
+        let line = try {
+            if std.sys.Poll.wait(mut b.poll, mut events, .Some(until - now))? == 0 { continue }
+            let c = std.sys.Net.accept(b.listener)?
+            let line = answer_browser(c, b.state)
+            std.sys.Net.close_quiet(move c)
+            line
+        } catch { e => fail net_error(doing, e) }
+        match read_return(line, b.state) {
+            .Code(code) => {
+                Journal.note("the browser came back with a code")
+                return code
+            },
+            .Declined(why) => {
+                Journal.note("the browser came back with a refusal")
+                fail .Refused { why: if why == "access_denied" { "it was declined in the browser" } else { "the page answered with an error" } }
+            },
+            .Other => Journal.note("a request that is not the sign-in was ignored"),
+        }
+    }
+    fail .Refused { why: "nobody finished it in the browser" }
+}
+
+/// Reads the first line of a request and answers it. A browser may open a line and say nothing on it, so nobody
+/// gets more than a second. What was read counts also when the answer does not get through.
+priv fn answer_browser(c: std.os.Fd, state: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Journal } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        hear_browser(c, mut got)?
+    } catch { e => Journal.note("the browser's line broke: ${e.kind.message()}") }
+    let end = std.bytes.find_byte(got, 0, got.len(), '\n')
+    if end == got.len() { return "" }
+    let line = std.text.from_utf8_lossy(got.view_range(0, end))
+    let (status, title, body) = match read_return(line, state) {
+        .Code(_) => ("200 OK", "Spotify agreed", "You can close this tab and go back to the player."),
+        .Declined(_) => ("200 OK", "Not signed in", "You can close this tab. Start again when you like."),
+        .Other => ("404 Not Found", "Nothing here", "This page only waits for Spotify's sign-in."),
+    }
+    let page = "<!doctype html><meta charset=utf-8><title>$title</title><body style=\"font:16px system-ui;background:#111;color:#eee;display:grid;place-items:center;height:90vh\"><div><h1>$title</h1><p>$body</p></div>"
+    try {
+        std.sys.Net.send(c, "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${page.len()}\r\n\r\n$page")?
+        std.sys.Net.shutdown_write(c)?
+    } catch { e => Journal.note("the browser did not take our page: ${e.kind.message()}") }
+    line
+}
+
+/// The whole head of a request is read: closing on unread bytes would cut our answer off.
+priv fn hear_browser(c: std.os.Fd, mut got: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, c.borrow(), std.sys.Token { raw: WAITING_TOKEN }, std.sys.Interest.of(.Readable))?
+    let until = std.sys.Clock.now() + SECOND
+    let events: Vec<std.sys.PollEvent> = []
+    while std.bytes.find(got, 0, got.len(), b"\r\n\r\n") == got.len() && got.len() < 32_768 {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? == 0 { continue }
+        if std.sys.Net.recv_upto(c, mut got, 8192)? == 0 { break }
+    }
+}
+
+/// Asks the token server; its refusal is told in words we know, never in its own, which may hold what was sent.
+priv fn token_request(form: str, doing: str) -> Passes needs { Web, Journal } fails { Error } {
+    let r = fetch(Request {
+        method: "POST", url: "https://accounts.spotify.com/api/token",
+        headers: [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")],
+        body: std.bytes.of_str(form),
+    }, doing)?
+    let v = std.json.Value.parse_bytes(r.body) ?? .Null
+    if r.status >= 400 && r.status < 500 && r.status != 429 {
+        fail .Refused { why: match text_at(v, "error") {
+            "invalid_grant" => if form.contains("grant_type=refresh_token") { "your app's pass is not valid any more; run `spot app CLIENT_ID` again" } else { "the code of the browser was not valid any more; try again" },
+            "invalid_client" => "it does not know this program or Client ID",
+            "invalid_scope" => "it did not accept what we asked for",
+            _ => "it did not accept our request while $doing (HTTP ${r.status})",
+        } }
+    }
+    if r.status != 200 { fail .Http { doing: doing.clone(), status: r.status } }
+    let access = text_at(v, "access_token")
+    if access.is_empty() { fail .Garbled { doing: doing.clone(), why: "there is no token in it" } }
+    Passes { access, refresh: text_at(v, "refresh_token"), lasts: std.num.max(number_at(v, "expires_in"), 60) }
+}

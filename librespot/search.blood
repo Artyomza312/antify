@@ -1,0 +1,303 @@
+/// Search over everything Spotify has, and what it offers by itself: Made for you, new releases, radio, recently played.
+namespace librespot
+
+/// What a search found. Of each kind the best come first; `more` says that asking from further on brings more.
+pub struct Found {
+    pub songs: Vec<Track> = []
+    pub albums: Vec<Card> = []
+    pub artists: Vec<Card> = []
+    pub playlists: Vec<Card> = []
+    pub shows: Vec<Card> = []
+    pub episodes: Vec<Card> = []
+    pub more: bool = false
+    /// Only songs were looked for, because the ways to the rest are closed just now.
+    pub only_songs: bool = false
+}
+
+priv const DOING_SEARCH: str = "searching"
+
+/// Searches everything at once, in one question, so it can follow the typing. `from` and `count` go for each kind.
+pub fn Session.find(mut s: Session, text: str, from: u64 = 0, count: u64 = 20) -> Found needs { World } fails { Error } {
+    if text.trim().is_empty() { return Found {} }
+    let last: Error = .NoApp
+    for way in ways(s, true) {
+        try {
+            return if way is .WebApi { web_find(mut s, text, from, count)? } else { graph_find(mut s, text, from, count)? }
+        } catch { e => {
+            last = e.clone()
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    // The last way needs no hash and no app, but knows only songs, and gives them all at once.
+    if s.config.route is .WebApi || from > 0 { fail last }
+    let songs = resolver_find(mut s, text)?
+    Found { songs, only_songs: true }
+}
+
+/// Songs that Spotify finds for `text`, the best first.
+pub fn Session.search(mut s: Session, text: str) -> Vec<Track> needs { World } fails { Error } { s.find(text)?.songs.clone() }
+
+priv fn uri_at(v: std.json.Value, path: str) -> Option<Uri> { .Some(Uri.parse(text_at(v, path)) ?? return .None) }
+
+/// Names in a list, such as artists, joined.
+priv fn names_at(v: std.json.Value, path: str, name: str) -> Vec<str> { [text_at(v, "$path/$i/$name") for i in 0..count_at(v, path)] }
+
+priv fn graph_find(mut s: Session, text: str, from: u64, count: u64) -> Found needs { World } fails { Error } {
+    let v = graph(mut s, "searchDesktop", "{\"searchTerm\":${quoted(text)},\"offset\":$from,\"limit\":$count,\"numberOfTopResults\":5,\"includeAudiobooks\":false,\"includePreReleases\":false,\"includeAlbumPreReleases\":false,\"includeAuthors\":false,\"includeEpisodeContentRatingsV2\":false}", DOING_SEARCH)?
+    let .Some(r) = dig(v, "data/searchV2") else { fail .Garbled { doing: DOING_SEARCH, why: "there are no results in it" } }
+    let f = Found {}
+    for i in 0..count_at(r, "tracksV2/items") {
+        let .Some(d) = dig(r, "tracksV2/items/$i/item/data") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        f.songs.push(Track {
+            uri, name: text_at(d, "name"), ms: number_at(d, "duration/totalMilliseconds"),
+            artists: names_at(d, "artists/items", "profile/name"), artist_uris: uris_at(d, "artists/items"),
+            album: text_at(d, "albumOfTrack/name"), album_uri: uri_at(d, "albumOfTrack/uri"),
+            covers: pictures_at(d, "albumOfTrack/coverArt/sources"), explicit: text_at(d, "contentRating/label") == "EXPLICIT",
+            blocked: if dig(d, "playability/playable") is .Some(_) && !flag_at(d, "playability/playable") { .Some("Spotify says so") } else { .None },
+        })
+    }
+    for i in 0..count_at(r, "albumsV2/items") {
+        let .Some(d) = dig(r, "albumsV2/items/$i/data") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        f.albums.push(Card { uri, name: text_at(d, "name"), by: std.text.join(names_at(d, "artists/items", "profile/name"), ", "), note: "${number_at(d, "date/year")} ${text_at(d, "type").ascii_lower_str()}", covers: pictures_at(d, "coverArt/sources") })
+    }
+    for i in 0..count_at(r, "artists/items") {
+        let .Some(d) = dig(r, "artists/items/$i/data") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        f.artists.push(Card { uri, name: text_at(d, "profile/name"), covers: pictures_at(d, "visuals/avatarImage/sources") })
+    }
+    for i in 0..count_at(r, "playlists/items") {
+        let .Some(d) = dig(r, "playlists/items/$i/data") else { continue }
+        if graph_playlist(d) is .Some(c) { f.playlists.push(c) }
+    }
+    for i in 0..count_at(r, "podcasts/items") {
+        let .Some(d) = dig(r, "podcasts/items/$i/data") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        f.shows.push(Card { uri, name: text_at(d, "name"), by: text_at(d, "publisher/name"), covers: pictures_at(d, "coverArt/sources") })
+    }
+    for i in 0..count_at(r, "episodes/items") {
+        let .Some(d) = dig(r, "episodes/items/$i/data") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        f.episodes.push(Card { uri, name: text_at(d, "name"), by: text_at(d, "podcastV2/data/name"), note: minutes(number_at(d, "duration/totalMilliseconds")), covers: pictures_at(d, "coverArt/sources") })
+    }
+    for list in ["tracksV2", "albumsV2", "artists", "playlists", "podcasts", "episodes"] {
+        if number_at(r, "$list/totalCount") > from + count { f.more = true }
+    }
+    f
+}
+
+priv fn uris_at(v: std.json.Value, path: str) -> Vec<Uri> {
+    let out: Vec<Uri> = []
+    for i in 0..count_at(v, path) { if uri_at(v, "$path/$i/uri") is .Some(u) { out.push(u) } }
+    out
+}
+
+/// A playlist as named queries describe it.
+priv fn graph_playlist(d: std.json.Value) -> Option<Card> {
+    let .Some(uri) = uri_at(d, "uri") else { return .None }
+    if !(uri.kind is .Playlist) { return .None }
+    let covers: Vec<Cover> = []
+    for i in 0..count_at(d, "images/items") { for c in pictures_at(d, "images/items/$i/sources") { covers.push(c.clone()) } }
+    .Some(Card { uri, name: text_at(d, "name"), by: text_at(d, "ownerV2/data/name"), note: text_at(d, "description"), covers })
+}
+
+priv fn web_find(mut s: Session, text: str, from: u64, count: u64) -> Found needs { World } fails { Error } {
+    let q = ""
+    std.enc.push_percent(mut q, text.trim(), .Component)
+    // A person's own app gets ten of each kind at a time.
+    let n = std.num.min(count, 10)
+    let v = web(mut s, .Get, "/search?q=$q&type=track,album,artist,playlist,show,episode&limit=$n&offset=$from", "", DOING_SEARCH)?
+    let f = Found {}
+    for i in 0..count_at(v, "tracks/items") {
+        let .Some(d) = dig(v, "tracks/items/$i") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        f.songs.push(Track {
+            uri, name: text_at(d, "name"), ms: number_at(d, "duration_ms"), artists: names_at(d, "artists", "name"), artist_uris: uris_at(d, "artists"),
+            album: text_at(d, "album/name"), album_uri: uri_at(d, "album/uri"), covers: pictures_at(d, "album/images"), explicit: flag_at(d, "explicit"),
+            isrc: text_at(d, "external_ids/isrc"),
+        })
+    }
+    f.albums = web_cards(v, "albums/items")
+    f.artists = web_cards(v, "artists/items")
+    f.playlists = web_cards(v, "playlists/items")
+    f.shows = web_cards(v, "shows/items")
+    f.episodes = web_cards(v, "episodes/items")
+    for list in ["tracks", "albums", "artists", "playlists", "shows", "episodes"] { if number_at(v, "$list/total") > from + n { f.more = true } }
+    f
+}
+
+/// Cards of anything the Web API lists. It puts null where it withholds something.
+priv fn web_cards(v: std.json.Value, path: str) -> Vec<Card> {
+    let out: Vec<Card> = []
+    for i in 0..count_at(v, path) {
+        let .Some(d) = dig(v, "$path/$i") else { continue }
+        let .Some(uri) = uri_at(d, "uri") else { continue }
+        let c = Card { uri, name: text_at(d, "name"), covers: pictures_at(d, "images") }
+        match uri.kind {
+            .Album => {
+                c.by = std.text.join(names_at(d, "artists", "name"), ", ")
+                c.note = "${year_of(text_at(d, "release_date"))} ${text_at(d, "album_type")}"
+            },
+            .Playlist => {
+                c.by = text_at(d, "owner/display_name")
+                c.note = text_at(d, "description")
+            },
+            .Show => { c.by = text_at(d, "publisher") },
+            .Episode | .Track => { c.note = minutes(number_at(d, "duration_ms")) },
+            .Artist => {},
+        }
+        out.push(move c)
+    }
+    out
+}
+
+/// Songs by the resolver that turns any address, "spotify:search:.." too, into something to play.
+priv fn resolver_find(mut s: Session, text: str) -> Vec<Track> needs { World } fails { Error } {
+    let query = ""
+    for word in text.trim().split(" ") {
+        if word.is_empty() { continue }
+        if !query.is_empty() { query.push("+") }
+        std.enc.push_percent(mut query, word, .Component)
+    }
+    let uris = resolve_context(mut s, "spotify:search:$query", DOING_SEARCH)?
+    let out: Vec<Track> = []
+    for t in s.tracks(uris)? { if t is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+/// The songs behind a context address.
+priv fn resolve_context(mut s: Session, uri: str, doing: str) -> Vec<Uri> needs { World } fails { Error } {
+    let body = ask(mut s, Ask { path: "/context-resolve/v1/$uri", extras: false, doing: doing.clone() })?
+    let v = std.json.Value.parse_bytes(body) ?? .Null
+    if !v.is_object() { fail .Garbled { doing: doing.clone(), why: "it is not the JSON we expected" } }
+    let out: Vec<Uri> = []
+    for i in 0..count_at(v, "pages") {
+        for k in 0..count_at(v, "pages/$i/tracks") {
+            if uri_at(v, "pages/$i/tracks/$k/uri") is .Some(u) { if u.kind is .Track | .Episode && !out.contains(u) { out.push(u) } }
+        }
+    }
+    out
+}
+
+// ---- what Spotify offers by itself
+
+priv const MADE_FOR_YOU: str = "spotify:section:0JQ5DAUnp4wcj0bCb3wh3S"
+/// Spotify's DJ is no playlist that anyone else can play.
+priv const THE_DJ: str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq"
+
+/// Discover Weekly, Release Radar, Daily Mixes and the like. If Spotify's own shelf can not be read, those of them
+/// that are in the library, and what a search by their names brings.
+pub fn Session.made_for_you(mut s: Session) -> Vec<Card> needs { World } fails { Error } {
+    let doing = "reading what is made for you"
+    if !(s.config.route is .WebApi) {
+        try {
+            let out: Vec<Card> = []
+            // It wants a token that web pages carry; any number of that form serves.
+            let mark = std.enc.hex_str(random(16)?)
+            for page in 0u64..5 {
+                let v = graph(mut s, "homeSection", "{\"uri\":\"$MADE_FOR_YOU\",\"timeZone\":\"UTC\",\"sp_t\":\"$mark\",\"country\":${quoted(s.account.country)},\"sectionItemsOffset\":${page * 20},\"sectionItemsLimit\":20}", doing)?
+                let items = "data/homeSections/sections/0/sectionItems/items"
+                let n = count_at(v, items)
+                for i in 0..n {
+                    let .Some(d) = dig(v, "$items/$i/content/data") else { continue }
+                    if graph_playlist(d) is .Some(c) { if c.uri.text() != THE_DJ { out.push(c) } }
+                }
+                if n == 0 || number_at(v, "data/homeSections/sections/0/sectionItems/totalCount") <= (page + 1) * 20 { break }
+            }
+            if !out.is_empty() { return out }
+        } catch { e => Journal.note("another way: ${e.message()}") }
+    }
+    let names: [str; 5] = ["Discover Weekly", "Release Radar", "Daily Mix", "On Repeat", "daylist"]
+    let out: Vec<Card> = []
+    let have: Set<Uri> = Set.new()
+    for p in s.playlists()? {
+        for n in names { if p.owner == "spotify" && p.name.starts_with(n) && have.insert(p.uri) { out.push(Card { uri: p.uri, name: p.name.clone(), by: "Spotify", covers: p.covers.clone() }) } }
+    }
+    for n in names {
+        let f = try { s.find(n, 0, 10)? } catch { e => {
+            Journal.note(e.message())
+            break
+        } }
+        for c in f.playlists { if c.by == "Spotify" && c.name.starts_with(n) && have.insert(c.uri) { out.push(c.clone()) } }
+    }
+    out
+}
+
+/// A fresh station for a song, album, artist or playlist: songs like it.
+pub fn Session.radio(mut s: Session, seed: Uri) -> Vec<Uri> needs { World } fails { Error } {
+    let doing = "reading a radio"
+    try {
+        let v = std.json.Value.parse_bytes(ask(mut s, Ask { path: "/inspiredby-mix/v2/seed_to_playlist/$seed?response-format=json", accept: "application/json", doing: doing.clone() })?) ?? .Null
+        if uri_at(v, "mediaItems/0/uri") is .Some(u) {
+            let songs = playable(s.playlist(u)?.rows)
+            if !songs.is_empty() { return songs }
+        }
+    } catch { e => Journal.note("another way: ${e.message()}") }
+    resolve_context(mut s, "spotify:station:${seed.kind.word()}:${seed.id.text()}", doing)?
+}
+
+/// The newest albums and singles of the artists the person follows.
+pub fn Session.new_releases(mut s: Session) -> Vec<Card> needs { World } fails { Error } {
+    let doing = "reading new releases"
+    if !(s.config.route is .WebApi) {
+        try {
+            let v = graph(mut s, "queryWhatsNewFeed", "{\"offset\":0,\"limit\":50,\"onlyUnPlayedItems\":false,\"includedContentTypes\":[\"ALBUM\"],\"includeEpisodeContentRatingsV2\":false}", doing)?
+            let items = "data/whatsNewFeedItems/items"
+            let out: Vec<Card> = []
+            for i in 0..count_at(v, items) {
+                let .Some(d) = dig(v, "$items/$i/content/data") else { continue }
+                let .Some(uri) = uri_at(d, "uri") else { continue }
+                if uri.kind is .Album { out.push(Card { uri, name: text_at(d, "name"), by: std.text.join(names_at(d, "artists/items", "profile/name"), ", "), note: text_at(d, "date/isoString").replace("T00:00:00Z", ""), covers: pictures_at(d, "coverArt/sources") }) }
+            }
+            return out
+        } catch { e => Journal.note("another way: ${e.message()}") }
+    }
+    // The first two albums and singles of each artist, by their day. Spotify lists an artist's newest first.
+    let artists = [Uri.parse(r.uri)? for r in s.saved(.Artist)?]
+    let found = records(mut s, artists)?
+    let uris: Vec<Uri> = []
+    for u in artists {
+        let .Some(b) = found.get_view(u) else { continue }
+        let a = read_artist(u, b.view_of(), s.account.country)?
+        for i in 0..std.num.min(2, a.albums.len()) { uris.push(a.albums[i]) }
+        for i in 0..std.num.min(2, a.singles.len()) { uris.push(a.singles[i]) }
+    }
+    let albums: Vec<Album> = []
+    for x in s.albums(uris)? { if x is .Some(a) { albums.push(a.clone()) } }
+    albums.sort_by { a, b => b.date.cmp(a.date) }
+    [Card { uri: albums[i].uri, name: albums[i].name.clone(), by: std.text.join(albums[i].artists, ", "), note: albums[i].date.clone(), covers: albums[i].covers.clone() } for i in 0..std.num.min(50, albums.len())]
+}
+
+/// Something that was played: a playlist, album or artist, or a single song.
+@derive(Copy)
+pub struct Recent { pub uri: Uri, pub at_ms: i64 }
+
+/// What was played last, on any device, the newest first: the places songs were played from, and the songs
+/// themselves if the person's own app is set up.
+pub fn Session.recently_played(mut s: Session) -> Vec<Recent> needs { World } fails { Error } {
+    let doing = "reading what was played last"
+    let last: Error = .NoApp
+    for way in ways(s, false) {
+        try {
+            let out: Vec<Recent> = []
+            if way is .WebApi {
+                let v = web(mut s, .Get, "/me/player/recently-played?limit=50", "", doing)?
+                for i in 0..count_at(v, "items") { if uri_at(v, "items/$i/track/uri") is .Some(uri) { out.push(Recent { uri, at_ms: iso_ms(text_at(v, "items/$i/played_at")) }) } }
+                return out
+            }
+            let user = ""
+            std.enc.push_percent(mut user, s.account.user, .Component)
+            let v = std.json.Value.parse_bytes(ask(mut s, Ask { path: "/recently-played/v3/user/$user/recently-played?format=json&offset=0&limit=50&filter=default,collection-new-episodes", accept: "application/json", doing: doing.clone() })?) ?? .Null
+            for i in 0..count_at(v, "playContexts") {
+                if uri_at(v, "playContexts/$i/uri") is .Some(uri) { out.push(Recent { uri, at_ms: number_at(v, "playContexts/$i/lastPlayedTime").to_i64() }) }
+            }
+            return out
+        } catch { e => {
+            last = e.clone()
+            if !last.is_way_bound() { fail last }
+            Journal.note("another way: ${e.message()}")
+        } }
+    }
+    fail last
+}

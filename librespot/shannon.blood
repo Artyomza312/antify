@@ -1,0 +1,118 @@
+/// The Shannon stream cipher with its built-in MAC, which guards the line to the access point.
+/// Ported from the `shannon` crate that librespot uses.
+namespace librespot
+
+priv const SHANNON_START: u32 = 0x6996c53a
+priv const KEY_AT: u64 = 13
+
+pub struct Shannon {
+    priv r: [u32; 16]
+    priv crc: [u32; 16]
+    priv saved: [u32; 16]
+    priv konst: u32
+    priv stream: u32
+    /// The word being gathered, and how many of its bits are still to come.
+    priv word: u32
+    priv missing: u32
+}
+
+@inline priv fn shannon_f1(x: u32) -> u32 {
+    let w = x ^ (x.rotate_left(5) | x.rotate_left(7))
+    w ^ (w.rotate_left(19) | w.rotate_left(22))
+}
+
+@inline priv fn shannon_f2(x: u32) -> u32 {
+    let w = x ^ (x.rotate_left(7) | x.rotate_left(22))
+    w ^ (w.rotate_left(5) | w.rotate_left(19))
+}
+
+pub fn Shannon.new(key: [u8]) -> Shannon {
+    let zero: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let s = Shannon {
+        r: [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987],
+        crc: zero, saved: zero, konst: SHANNON_START, stream: 0, word: 0, missing: 0,
+    }
+    shannon_load(mut s, key)
+    s.konst = s.r[0]
+    s.saved = s.r
+    s
+}
+
+priv fn shannon_cycle(mut s: Shannon) {
+    let t = shannon_f1(s.r[12] ^ s.r[13] ^ s.konst) ^ s.r[0].rotate_left(1)
+    for i in 1u64..16 { s.r[i - 1] = s.r[i] }
+    s.r[15] = t
+    let u = shannon_f2(s.r[2] ^ s.r[15])
+    s.r[0] = s.r[0] ^ u
+    s.stream = u ^ s.r[8] ^ s.r[12]
+}
+
+priv fn shannon_load(mut s: Shannon, key: [u8]) {
+    let at: u64 = 0
+    while at < key.len() {
+        let w: u32 = 0
+        for i in 0u64..4 {
+            if at + i < key.len() { w |= key[at + i].to_u32() << (8 * i).to_u32() }
+        }
+        s.r[KEY_AT] = s.r[KEY_AT] ^ w
+        shannon_cycle(mut s)
+        at += 4
+    }
+    s.r[KEY_AT] = s.r[KEY_AT] ^ key.len().to_u32()
+    shannon_cycle(mut s)
+    s.crc = s.r
+    for _ in 0u64..16 { shannon_cycle(mut s) }
+    for i in 0u64..16 { s.r[i] = s.r[i] ^ s.crc[i] }
+}
+
+/// Starts the packet with number `n`.
+pub fn Shannon.nonce(mut s: Shannon, n: u32) {
+    s.r = s.saved
+    s.konst = SHANNON_START
+    let b: [u8; 4] = [(n >> 24).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()]
+    shannon_load(mut s, b)
+    s.konst = s.r[0]
+    s.missing = 0
+}
+
+priv fn shannon_mac(mut s: Shannon, w: u32) {
+    let t = s.crc[0] ^ s.crc[2] ^ s.crc[15] ^ w
+    for i in 1u64..16 { s.crc[i - 1] = s.crc[i] }
+    s.crc[15] = t
+    s.r[KEY_AT] = s.r[KEY_AT] ^ w
+}
+
+/// Enciphers or deciphers in place; the MAC gathers the plain bytes either way.
+priv fn shannon_run(mut s: Shannon, mut data: [u8], sealing: bool) {
+    for b in mut data {
+        if s.missing == 0 {
+            shannon_cycle(mut s)
+            s.word = 0
+            s.missing = 32
+        }
+        let at: u32 = 32 - s.missing
+        let from = b
+        let to = from ^ (s.stream >> at).to_u8()
+        b = to
+        s.word |= (if sealing { from } else { to }).to_u32() << at
+        s.missing -= 8
+        if s.missing == 0 { shannon_mac(mut s, s.word) }
+    }
+}
+
+pub fn Shannon.seal(mut s: Shannon, mut data: [u8]) { shannon_run(mut s, mut data, true) }
+pub fn Shannon.unseal(mut s: Shannon, mut data: [u8]) { shannon_run(mut s, mut data, false) }
+
+/// Ends the packet and fills `out` with its MAC.
+pub fn Shannon.finish(mut s: Shannon, mut out: [u8]) {
+    if s.missing != 0 { shannon_mac(mut s, s.word) }
+    shannon_cycle(mut s)
+    s.r[KEY_AT] = s.r[KEY_AT] ^ SHANNON_START ^ (s.missing << 3)
+    s.missing = 0
+    for i in 0u64..16 { s.r[i] = s.r[i] ^ s.crc[i] }
+    for _ in 0u64..16 { shannon_cycle(mut s) }
+    for i in 0u64..out.len() {
+        if i % 4 == 0 { shannon_cycle(mut s) }
+        out[i] = (s.stream >> (8 * (i % 4)).to_u32()).to_u8()
+    }
+}

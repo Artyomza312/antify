@@ -1,0 +1,188 @@
+/// The line on which Spotify tells what changes elsewhere: a playlist, the library, what another device plays.
+/// Its name at Spotify is the dealer. Without it, or when it is silent, the lists that are watched are looked at now
+/// and then.
+namespace librespot
+
+/// Something changed, here or on another device.
+pub enum Event {
+    /// A playlist has a new state; the one with this `revision` you know already if you made it.
+    Playlist { uri: Uri, revision: Vec<u8> }
+    /// The library's list of playlists changed: one more, one less, another order or folder.
+    Library
+    /// Something was liked, saved or followed, or not any more.
+    Saved { uri: str, on: bool }
+    /// A device came or went, or plays something else; `Session.devices` and `Session.elsewhere` know.
+    Devices
+    /// Another device tells this one what to do. Only after `Session.appear`.
+    Told(Command)
+}
+
+priv struct Live {
+    priv on: bool = false
+    priv h: u64 = 0
+    priv dealers: Vec<str> = []
+    /// Spotify's name for this line, which other requests must carry.
+    priv connection: str = ""
+    priv ping_at: u64 = 0
+    priv retry_at: u64 = 0
+    priv failures: u64 = 0
+    priv news: Vec<Event> = []
+    priv watched: Vec<Watched> = []
+    priv cluster: Cluster = Cluster {}
+    priv me: Me = Me {}
+}
+
+priv struct Watched { priv uri: Uri, priv revision: Vec<u8>, priv next: u64 }
+
+/// How often a watched playlist is looked at while the line is down, and while it is up, for safety.
+priv const LOOK_DOWN: u64 = 30
+priv const LOOK_UP: u64 = 300
+
+priv fn live_drop(mut l: Live) needs { Web } {
+    if l.h != 0 { Web.hang_up(l.h) }
+    l.h = 0
+    l.connection = ""
+}
+
+/// Tells from now on, through `Session.events`, what changes.
+pub fn Session.listen(mut s: Session) { s.live.on = true }
+
+/// Whether the line for changes is up; while it is not, only watched playlists are looked at, every 30 seconds.
+pub fn Session.is_live(s: Session) -> bool { !s.live.connection.is_empty() }
+
+/// Looks after a playlist that is on the screen, whatever happens to the line.
+pub fn Session.watch(mut s: Session, p: Playlist) needs { std.sys.Clock } {
+    s.unwatch(p.uri)
+    s.live.watched.push(Watched { uri: p.uri, revision: p.revision.clone(), next: std.sys.Clock.now() + LOOK_DOWN * SECOND })
+}
+
+pub fn Session.unwatch(mut s: Session, uri: Uri) {
+    s.live.watched = [w.clone() for w in s.live.watched if w.uri != uri]
+}
+
+/// What changed since the last call. Call it with `tick`; connecting anew may take a few seconds.
+pub fn Session.events(mut s: Session) -> Vec<Event> needs { World } {
+    let now = std.sys.Clock.now()
+    if s.live.on && s.live.h == 0 && now >= s.live.retry_at { live_open(mut s) }
+    if s.live.h != 0 {
+        try {
+            while Web.hear(s.live.h)? is .Some(m) {
+                try { live_message(mut s, m)? } catch { e => Journal.note("a message about changes was lost: ${e.message()}") }
+            }
+            if now >= s.live.ping_at {
+                // Two unanswered questions: the line is dead.
+                if Web.silence(s.live.h, true) > 65_000 { fail Error.Network { doing: "listening for changes", why: "it has been silent for too long" } }
+                s.live.ping_at = now + 30 * SECOND
+            }
+        } catch { e => live_failed(mut s, e) }
+    }
+    live_look(mut s)
+    std.mem.replace(mut s.live.news, [])
+}
+
+priv fn live_failed(mut s: Session, e: Error) needs { Web, Journal, std.sys.Clock } {
+    Journal.note("the line for changes is gone: ${e.message()}")
+    live_drop(mut s.live)
+    s.live.failures += 1
+    let pause: [u64; 4] = [2, 10, 30, 60]
+    s.live.retry_at = std.sys.Clock.now() + pause[std.num.min(s.live.failures - 1, 3)] * SECOND
+}
+
+priv fn live_open(mut s: Session) needs { World } {
+    try {
+        if s.live.dealers.is_empty() { find_servers(mut s) }
+        let host = s.live.dealers[0].clone()
+        s.live.dealers = s.live.dealers.slice(1, s.live.dealers.len())
+        let token = access_token(mut s)?
+        Journal.note("listening for changes at $host")
+        s.live.h = Web.talk("wss://$host/?access_token=$token")
+        if s.live.h == 0 { fail Error.Garbled { doing: "listening for changes", why: "an address that can not be read" } }
+        s.live.ping_at = std.sys.Clock.now() + 30 * SECOND
+    } catch { e => live_failed(mut s, e) }
+}
+
+/// Looks at the watched playlists whose time has come.
+priv fn live_look(mut s: Session) needs { World } {
+    let now = std.sys.Clock.now()
+    for i in 0..s.live.watched.len() {
+        if now < s.live.watched[i].next { continue }
+        s.live.watched[i].next = now + (if s.is_live() { LOOK_UP } else { LOOK_DOWN }) * SECOND
+        let uri = s.live.watched[i].uri
+        try {
+            let p = s.playlist(uri, 0, 0)?
+            if p.revision != s.live.watched[i].revision {
+                s.live.watched[i].revision = p.revision.clone()
+                s.live.news.push(.Playlist { uri, revision: p.revision.clone() })
+            }
+        } catch { e => Journal.note("looking after a playlist: ${e.message()}") }
+    }
+}
+
+/// The bytes of a payload: base64, and perhaps packed. Some come as they are.
+priv fn payload_bytes(v: std.json.Value, packed: bool) -> Vec<u8> needs { Journal } {
+    let .Some(t) = v.as_str() else { return std.bytes.of_str(v.encode()) }
+    let raw = std.enc.base64_decode_vec(t, .Standard) ?? return std.bytes.of_str(t)
+    if !packed { return raw }
+    let d = std.compress.gzip.Decoder.new()
+    let out: Vec<u8> = []
+    try {
+        let _ = d.push_bounded(raw, 16_000_000, mut out)?
+        let _ = d.finish_bounded(16_000_000, mut out)?
+    } catch { e => {
+        Journal.note("a packed message can not be opened: $e")
+        return []
+    } }
+    out
+}
+
+priv fn live_message(mut s: Session, message: [u8]) needs { World } fails { Error } {
+    let v = std.json.Value.parse_bytes(message) ?? .Null
+    let packed = text_at(v, "headers/Transfer-Encoding") == "gzip"
+    if text_at(v, "type") == "request" {
+        // Whatever we make of it, Spotify wants to hear that it came.
+        let body: Vec<u8> = if dig(v, "payload/compressed") is .Some(x) { payload_bytes(x, packed) } else { [] }
+        let c = read_command(std.json.Value.parse_bytes(body) ?? .Null, mut s.live.me)
+        Web.say(s.live.h, "{\"type\":\"reply\",\"key\":${quoted(text_at(v, "key"))},\"payload\":{\"success\":${c is .Some(_)}}}")
+        if c is .Some(x) { s.live.news.push(.Told(x.clone())) }
+        return
+    }
+    let uri = text_at(v, "uri")
+    // With %3D for "=" in it, which is a header's name and no path here.
+    if uri.starts_with("hm://pusher/v1/connections/") {
+        s.live.connection = text_at(v, "headers/Spotify-Connection-Id")
+        s.live.failures = 0
+        Journal.note("the line for changes is up")
+        me_announce(mut s, .NewDevice)?
+        return
+    }
+    let body: Vec<u8> = if dig(v, "payloads/0") is .Some(x) { payload_bytes(x, packed) } else { [] }
+    if uri.starts_with("hm://playlist/v2/playlist/") {
+        let tail = uri.replace("hm://playlist/v2/playlist/", "")
+        let u = Uri.parse("spotify:playlist:$tail") ?? return
+        // PlaylistModificationInfo
+        let revision = deep(body, [2], "listening for changes") ?? []
+        for i in 0..s.live.watched.len() { if s.live.watched[i].uri == u { s.live.watched[i].revision = revision.clone() } }
+        s.live.news.push(.Playlist { uri: u, revision })
+    } else if uri.starts_with("hm://playlist/v2/user/") {
+        s.live.news.push(.Library)
+    } else if uri.starts_with("hm://collection/") {
+        // There are more sets than the ones that say what is saved.
+        let set = uri.split("/")[3]
+        if !(set == "collection" || set == "artist" || set == "show" || set == "listenlater") { return }
+        let j = std.json.Value.parse_bytes(body) ?? .Null
+        for i in 0..count_at(j, "items") {
+            s.live.news.push(.Saved { uri: "spotify:${text_at(j, "items/$i/type")}:${text_at(j, "items/$i/identifier")}", on: !flag_at(j, "items/$i/removed") })
+        }
+    } else if uri.starts_with("hm://connect-state/v1/cluster") {
+        // ClusterUpdate
+        s.live.cluster = read_cluster(deep(body, [1], DOING_DEVICES)?)?
+        s.live.news.push(.Devices)
+    } else if uri.starts_with("hm://connect-state/v1/connect/volume") {
+        for p in parts(body, DOING_DEVICES)? {
+            if p.n == 1 {
+                s.live.me.volume = p.value.to_u32()
+                s.live.news.push(.Told(.Volume(percent_of(p.value))))
+            }
+        }
+    }
+}

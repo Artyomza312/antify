@@ -1,0 +1,570 @@
+/// `spot selftest`: tries every reading and, on one playlist of its own, every change, by each way there is, and puts
+/// everything back.
+namespace librespot
+
+/// The one playlist the test makes, changes and removes.
+pub const TEST_NAME: str = "Blood music test"
+priv const TEST_ABOUT: str = "Made by spot selftest; it goes away by itself."
+
+priv struct Tally { priv way: str = "", priv good: u64 = 0, priv bad: u64 = 0, priv began: u64 = 0 }
+
+priv fn put(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// One line about one thing; `r` holds what to say of it.
+priv fn told(mut t: Tally, what: str, r: Result<str, Error>) needs { std.sys.Stdio, std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - t.began) / 1_000_000
+    let way = if t.way == "app" { "app   " } else { "client" }
+    match r {
+        .Ok(s) => {
+            t.good += 1
+            put("ok      $way  $what${if s.is_empty() { "" } else { ": $s" }}  ($ms ms)")
+        },
+        .Err(e) => {
+            t.bad += 1
+            put("FAILED  $way  $what: ${e.message()}  ($ms ms)")
+        },
+    }
+    t.began = std.sys.Clock.now()
+}
+
+priv fn wrong(why: str) -> Error { .Garbled { doing: "checking the outcome", why: why.clone() } }
+
+/// Reads the list anew and compares it, row for row.
+priv fn holds(mut s: Session, mut p: Playlist, want: Vec<str>) -> str needs { World } fails { Error } {
+    let q = s.whole_playlist(p.uri)?
+    let got = [r.uri.clone() for r in q.rows]
+    p = q
+    if got != want { fail wrong("it holds ${got.len()} rows, not the ${want.len()} we expect in their order") }
+    "${want.len()} rows, each in its place"
+}
+
+/// Runs it all; true when nothing failed. Prints a line for each thing. `only` "reading" changes nothing, and "rename"
+/// tries just names and words, telling every step;
+/// "library" pins and order, "folder" folders (nothing else tries those).
+pub fn Session.selftest(mut s: Session, only: str = "") -> bool needs { World, std.sys.Stdio } {
+    let t = Tally { began: std.sys.Clock.now() }
+    if only == "rename" {
+        put("This makes one private playlist, \"$TEST_NAME\", renames it back and forth, and removes it again.\n")
+        let both: Vec<Route> = if s.app() is .Some(_) { [.Client, .WebApi] } else { [.Client] }
+        for way in both {
+            t.way = if way is .Client { "client" } else { "app" }
+            s.take_route(way)
+            test_changes(mut s, mut t, [], only)
+        }
+        return test_end(mut s, t)
+    }
+    if only == "library" || only == "folder" {
+        put("This makes one private playlist, \"$TEST_NAME\", ${if only == "folder" { "and a folder of that name, tries them together" } else { "pins and moves it" }}, and removes it again.\n")
+        t.way = "client"
+        s.take_route(.Client)
+        if only == "library" { test_entries(mut s, mut t) }
+        test_changes(mut s, mut t, [], only)
+        return test_end(mut s, t)
+    }
+    if only == "reading" {
+        t.way = "client"
+        s.take_route(.Client)
+        let _ = test_reading(mut s, mut t)
+        return test_end(mut s, t)
+    }
+    s.listen()
+    put("This makes one private playlist, \"$TEST_NAME\", tries everything on it, and removes it again.")
+    put("One song is liked and unliked. Nothing else of yours is changed.\n")
+    let _ = s.events()
+    t.way = "client"
+    s.take_route(.Client)
+    let songs = test_reading(mut s, mut t)
+    let live = false
+    for _ in 0u64..50 {
+        if live { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let _ = s.events()
+        live = s.is_live()
+    }
+    told(mut t, "the line for changes", if live { .Ok("${s.devices().len()} devices of yours are on") } else { .Err(wrong("it did not come up within 5 seconds")) })
+    test_changes(mut s, mut t, songs, "")
+    if s.app() is .Some(_) {
+        put("")
+        t.way = "app"
+        s.take_route(.WebApi)
+        test_app_reading(mut s, mut t)
+        test_changes(mut s, mut t, songs, "")
+    } else {
+        put("\nYour own app was not tried: none is set up (`spot app CLIENT_ID`).")
+    }
+    test_end(mut s, t)
+}
+
+priv fn test_end(mut s: Session, t: Tally) -> bool needs { std.sys.Stdio } {
+    s.take_route(.Best)
+    for h in s.lost_queries { put("note: Spotify does not know the named query ${h[0..8]}.. any more; graph.blood has the table") }
+    put("\n${t.good} ok, ${t.bad} failed.")
+    t.bad == 0
+}
+
+/// Reads everything there is, and answers some songs to go on with.
+priv fn test_reading(mut s: Session, mut t: Tally) -> Vec<Track> needs { World, std.sys.Stdio } {
+    let shelves: Vec<Shelf> = []
+    told(mut t, "library playlists", try {
+        shelves = s.playlists()?
+        let folders = [x.folder.clone() for x in shelves if !x.folder.is_empty()]
+        let bare = [x.name.clone() for x in shelves if x.covers.is_empty()]
+        let nameless = [x.uri for x in shelves if x.name.is_empty()]
+        "${shelves.len()}, ${folders.len()} of them in folders, ${bare.len()} without a cover${if nameless.is_empty() { "" } else { ", ${nameless.len()} WITHOUT A NAME: ${std.text.join([u.text() for u in nameless], " ")}" }}"
+    })
+    let longest: Option<Shelf> = .None
+    for x in shelves { if longest is .None || (longest is .Some(l) && x.length > l.length) { longest = .Some(x.clone()) } }
+    if longest is .Some(l) {
+        told(mut t, "your longest playlist, whole", try {
+            let p = s.whole_playlist(l.uri)?
+            let marked = [r.uri.clone() for r in p.rows if !r.mark.is_empty()]
+            "${p.rows.len()} rows, ${marked.len()} with a mark of their own"
+        })
+        told(mut t, "its first 200 songs with names", try {
+            let p = s.playlist(l.uri, 0, 200)?
+            let uris = playable(p.rows)
+            let known: u64 = 0
+            let gone: Vec<str> = []
+            for x in s.tracks(uris)? { if x is .Some(_) { known += 1 } }
+            let i: u64 = 0
+            for x in s.tracks(uris)? {
+                if x is .None { gone.push("${uris[i]} is not in Spotify's catalogue any more") }
+                i += 1
+            }
+            let files: u64 = 0
+            for r in p.rows {
+                if r.uri.starts_with("spotify:local:") { files += 1 } else if (try Uri.parse(r.uri)) is .Err(_) { gone.push("${r.uri} is of a kind we do not know") }
+            }
+            if files > 0 { gone.push("$files local files, named in their address") }
+            "$known of ${p.rows.len()}${if gone.is_empty() { "" } else { "; the rest: ${std.text.join(gone, "; ")}" }}"
+        })
+    }
+    told(mut t, "covers for the playlists without one", try {
+        let bare = [x.clone() for x in shelves if x.covers.is_empty()]
+        let four: Vec<str> = []
+        let one: u64 = 0
+        for c in s.album_covers(bare)? {
+            if c.len() == 4 { four.push(mosaic_address(c)) } else if c.len() == 1 { one += 1 }
+        }
+        // Spotify can also hand out the four as one picture; is it so?
+        let whole = if four.is_empty() { "" } else {
+            let r = fetch(Request { method: "GET", url: four[0].clone(), headers: [("User-Agent", USER_AGENT)], body: [] }, "loading a cover")?
+            "; as one picture from Spotify: HTTP ${r.status}, ${r.body.len()} bytes"
+        }
+        "${four.len()} of four albums, $one of one, ${bare.len() - four.len() - one} without any$whole"
+    })
+    test_entries(mut s, mut t)
+    for kind in [Kind.Track, Kind.Album, Kind.Artist, Kind.Show, Kind.Episode] {
+        told(mut t, "saved ${kind.word()}s", try { "${s.saved(kind)?.len()}" })
+    }
+    let found = Found {}
+    told(mut t, "search for \"never gonna give you up\"", try {
+        found = s.find("never gonna give you up", 0, 20)?
+        let what = "${found.songs.len()} songs, ${found.albums.len()} albums, ${found.artists.len()} artists, ${found.playlists.len()} playlists, ${found.shows.len()} shows, ${found.episodes.len()} episodes"
+        if found.songs.is_empty() { fail wrong(what) }
+        if found.only_songs { "only songs, by the resolver: ${found.songs.len()}" } else { what }
+    })
+    if !found.only_songs { told(mut t, "its second page", try {
+        let more = s.find("never gonna give you up", 20, 20)?
+        "${more.songs.len()} more songs"
+    }) }
+    told(mut t, "songs by the resolver", try {
+        let n = resolver_find(mut s, "never gonna give you up")?.len()
+        if n == 0 { fail wrong("none") }
+        "$n"
+    })
+    if !found.songs.is_empty() {
+        let song = found.songs[0].clone()
+        if song.album_uri is .Some(u) {
+            told(mut t, "an album", try {
+                let a = s.album(u)?
+            if a.name.is_empty() { fail wrong("no name") }
+                "\"${a.name}\", ${a.date}, ${a.songs.len()} songs"
+            })
+        }
+        if song.artist_uris.get_view(0) is .Some(u) {
+            let artist = u.to_owned()
+            told(mut t, "an artist", try {
+                let a = s.artist(artist)?
+            if a.name.is_empty() { fail wrong("no name") }
+                "${a.name}: ${a.popular.len()} popular songs, ${a.albums.len()} albums, ${a.singles.len()} singles"
+            })
+            told(mut t, "related artists", try { "${s.related(artist)?.len()}" })
+        }
+        told(mut t, "a radio", try {
+            let n = s.radio(song.uri)?.len()
+            if n == 0 { fail wrong("no songs") }
+            "$n songs"
+        })
+        told(mut t, "lyrics", try { if s.lyrics(song.uri)? is .Some(l) { "${l.lines.len()} lines" } else { "none for this song" } })
+    }
+    if !found.shows.is_empty() {
+        let show = found.shows[0].uri
+        told(mut t, "a show", try {
+            let w = s.show(show)?
+            if w.name.is_empty() { fail wrong("no name") }
+            "\"${w.name}\", ${w.episodes.len()} episodes"
+        })
+    }
+    told(mut t, "made for you", try {
+        let c = s.made_for_you()?
+        if c.is_empty() { "nothing" } else { "${c.len()}, the first is \"${c[0].name}\"" }
+    })
+    told(mut t, "new releases", try { "${s.new_releases()?.len()}" })
+    told(mut t, "recently played", try {
+        let r = s.recently_played()?
+        "${r.len()}, ${s.cards([x.uri for x in r])?.len()} of them with a name"
+    })
+    told(mut t, "names of people", try { if s.people([s.account.user.clone()])?[0] == s.account.user { "only the user name came back" } else { "found" } })
+    found.songs
+}
+
+priv fn test_app_reading(mut s: Session, mut t: Tally) needs { World, std.sys.Stdio } {
+    told(mut t, "library playlists", try { "${s.playlists()?.len()}" })
+    for kind in [Kind.Album, Kind.Artist, Kind.Show] { told(mut t, "saved ${kind.word()}s", try { "${s.saved(kind)?.len()}" }) }
+    told(mut t, "search", try {
+        let f = s.find("never gonna give you up", 0, 10)?
+        "${f.songs.len()} songs, ${f.albums.len()} albums, ${f.artists.len()} artists, ${f.playlists.len()} playlists, ${f.shows.len()} shows, ${f.episodes.len()} episodes"
+    })
+    told(mut t, "recently played", try { "${s.recently_played()?.len()} songs" })
+}
+
+priv fn test_changes(mut s: Session, mut t: Tally, songs: Vec<Track>, only: str) needs { World, std.sys.Stdio } {
+    if only.is_empty() && songs.len() < 5 {
+        told(mut t, "every change", .Err(wrong("without songs from the search there is nothing to change with")))
+        return
+    }
+    let made: Option<Playlist> = .None
+    told(mut t, "make a private playlist", try {
+        let (p, _) = s.new_playlist(TEST_NAME, TEST_ABOUT, false)?
+        made = .Some(p.clone())
+        let q = s.playlist(p.uri, 0, 0)?
+        if q.name != TEST_NAME || q.about != TEST_ABOUT { fail wrong("it is called \"${q.name}\", \"${q.about}\"") }
+        openness(mut s, mut t, p.uri, false)?
+    })
+    // Without one of our own nothing is touched.
+    let .Some(p) = made else { return }
+    if only == "rename" { test_words(mut s, mut t, mut p, true) } else if only == "folder" { test_folder(mut s, mut t, p.uri.text()) } else if only == "library" { test_place(mut s, mut t, p.uri.text()) } else {
+        test_on(mut s, mut t, mut p, [songs[i].uri.text() for i in 0u64..5])
+        test_like(mut s, mut t, songs)
+        if t.way == "client" { test_place(mut s, mut t, p.uri.text()) }
+    }
+    let uri = p.uri
+    told(mut t, "remove the playlist", try {
+        let back = s.unfollow(uri)?
+        let left = [x.uri for x in s.playlists()? if x.uri == uri]
+        if !left.is_empty() { fail wrong("it is still in the library") }
+        // Once back and away again, so that undoing a deletion is tried too.
+        let again = s.undo(back)?
+        let there = [x.uri for x in s.playlists()? if x.uri == uri]
+        if there.is_empty() { fail wrong("undoing did not bring it back") }
+        let _ = s.undo(again)?
+        let gone = [x.uri for x in s.playlists()? if x.uri == uri]
+        if !gone.is_empty() { fail wrong("it is in the library again") }
+        "gone, back by undo, and gone"
+    })
+    // Whatever went wrong above, it must not stay.
+    let last: Result<str, Error> = try {
+        if t.way == "client" { try { let _ = s.unpin(uri.text())? } catch { e => Journal.note("the pin: ${e.message()}") } }
+        let left = [x.uri for x in s.playlists()? if x.uri == uri]
+        if !left.is_empty() { let _ = s.unfollow(uri)? }
+        ""
+    }
+    if last is .Err(e) { put("PLEASE LOOK: \"$TEST_NAME\" ($uri) may still be in your library (${e.message()}). Remove it by hand.") }
+}
+
+priv fn test_on(mut s: Session, mut t: Tally, mut p: Playlist, x: Vec<str>) needs { World, std.sys.Stdio } {
+    let client = t.way == "client"
+    let start: Vec<str> = [x[0].clone(), x[1].clone(), x[0].clone(), x[2].clone(), x[0].clone(), x[3].clone()]
+    let bad = t.bad
+    told(mut t, "add 6 songs, one of them three times", try {
+        let _ = s.add(mut p, start)?
+        holds(mut s, mut p, start)?
+    })
+    if t.bad > bad { return }
+    if client {
+        // Our own change comes back to us on the line, as another device's would.
+        let since = std.sys.Clock.now()
+        told(mut t, "hearing of it on the line for changes", try {
+            let heard = false
+            while !heard && std.sys.Clock.now() - since < 10 * SECOND {
+                for e in s.events() { if e is .Playlist { uri, .. } { if uri == p.uri { heard = true } } }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            if !heard { fail wrong("nothing came within 10 seconds, so watched playlists are looked at every ${LOOK_DOWN} s") }
+            ""
+        })
+    }
+    told(mut t, "add a song at place 3, and undo", try {
+        let u = s.add(mut p, [x[4].clone()], .Some(2))?
+        let _ = holds(mut s, mut p, [x[0].clone(), x[1].clone(), x[4].clone(), x[0].clone(), x[2].clone(), x[0].clone(), x[3].clone()])?
+        let _ = s.undo(u)?
+        holds(mut s, mut p, start)?
+    })
+    if client {
+        told(mut t, "remove just the second copy of a song, and undo", try {
+            let u = s.remove(mut p, [2])?
+            let _ = holds(mut s, mut p, [x[0].clone(), x[1].clone(), x[2].clone(), x[0].clone(), x[3].clone()])?
+            let _ = s.undo(u)?
+            holds(mut s, mut p, start)?
+        })
+        told(mut t, "a local file in and out", try {
+            let u = s.add(mut p, ["spotify:local:Blood+Music:Test:A+Song:123"], .Some(1))?
+            let with_file = s.whole_playlist(p.uri)?
+            if with_file.rows.len() != 7 || !same_thing(with_file.rows[1].uri, "spotify:local:Blood+Music:Test:A+Song:123") { fail wrong("it is not at its place") }
+            let _ = s.undo(u)?
+            holds(mut s, mut p, start)?
+        })
+    } else {
+        told(mut t, "remove a song, and undo", try {
+            let u = s.remove(mut p, [1])?
+            let _ = holds(mut s, mut p, [x[0].clone(), x[0].clone(), x[2].clone(), x[0].clone(), x[3].clone()])?
+            let _ = s.undo(u)?
+            holds(mut s, mut p, start)?
+        })
+    }
+    told(mut t, "move two songs to the top, and undo", try {
+        let u = s.move_rows(mut p, [3, 5], 0)?
+        let _ = holds(mut s, mut p, [x[2].clone(), x[3].clone(), x[0].clone(), x[1].clone(), x[0].clone(), x[0].clone()])?
+        let _ = s.undo(u)?
+        holds(mut s, mut p, start)?
+    })
+    told(mut t, "move a song into the middle, and undo", try {
+        let u = s.move_rows(mut p, [1], 4)?
+        let _ = holds(mut s, mut p, [x[0].clone(), x[0].clone(), x[2].clone(), x[1].clone(), x[0].clone(), x[3].clone()])?
+        let _ = s.undo(u)?
+        holds(mut s, mut p, start)?
+    })
+    told(mut t, "two changes that cross each other", try {
+        // The second one knows only the list before the first.
+        let old = p.clone()
+        let a = s.add(mut p, [x[4].clone()], .Some(0))?
+        let b = s.remove(mut old, [1])?
+        let _ = holds(mut s, mut p, [x[4].clone(), x[0].clone(), x[0].clone(), x[2].clone(), x[0].clone(), x[3].clone()])?
+        let _ = s.undo(b)?
+        let _ = s.undo(a)?
+        holds(mut s, mut p, start)?
+    })
+    test_words(mut s, mut t, mut p, false)
+    told(mut t, "public, and private again", try {
+        let u = s.set_public(p.uri, true)?
+        let on = openness(mut s, mut t, p.uri, true)?
+        let _ = s.undo(u)?
+        "$on; then ${openness(mut s, mut t, p.uri, false)?}"
+    })
+}
+
+/// Reads who may see the playlist and compares it.
+priv fn openness(mut s: Session, mut t: Tally, uri: Uri, want: bool) -> str needs { World } fails { Error } {
+    let (open, _) = base_permission(mut s, uri)?
+    let (all, _) = root_list(mut s)?
+    let shown = [r.public for r in all.rows if r.uri == uri.text()]
+    if shown.len() != 1 { fail wrong("it is ${shown.len()} times in the library") }
+    let now = "${if open { "anybody may open it" } else { "nobody else may open it" }}, ${if shown[0] { "it shows" } else { "it does not show" }} on the profile"
+    // The app's way does not say by itself what the profile shows.
+    if open != want || (t.way == "client" && shown[0] != want) { fail wrong(now) }
+    now
+}
+
+/// Pins and days, by the named query and from the library's lists, and whether both say the same.
+priv fn test_entries(mut s: Session, mut t: Tally) needs { World, std.sys.Stdio } {
+    let all: Vec<Entry> = []
+    let asked = true
+    told(mut t, "the library with pins and days", try {
+        all = try { graph_entries(mut s, false)? } catch { e => {
+            if !e.is_way_bound() { fail e }
+            asked = false
+            pieced_entries(mut s)?
+        } }
+        "${if asked { "" } else { "only from its pieces, without pins: " }}${counted(all)}"
+    })
+    if !asked { return }
+    // How Spotify's "Recents" treats what was never played.
+    told(mut t, "the order Spotify gives by itself", try {
+        let v = library_page(mut s, 0)?
+        let rest = [x.clone() for x in all if !x.pinned]
+        let off: u64 = 0
+        for i in 1..rest.len() { if std.num.max(rest[i].added_ms, rest[i].played_ms) > std.num.max(rest[i - 1].added_ms, rest[i - 1].played_ms) { off += 1 } }
+        "\"${text_at(v, "data/me/libraryV3/selectedSortOrder/name")}\"; $off of ${rest.len()} are out of line if it means the later of added and played"
+    })
+    told(mut t, "the same from its pieces", try {
+        let p = pieced_entries(mut s)?
+        let missing: u64 = 0
+        let days: u64 = 0
+        for x in all {
+            let .Some(i) = p.find_index({ y => y.uri == x.uri }) else {
+                missing += 1
+                continue
+            }
+            // Seconds and milliseconds may be cut off.
+            if x.added_ms > 0 && (x.added_ms / 1000 - p[i].added_ms / 1000).abs() > 1 { days += 1 }
+        }
+        let more = [1u8 for x in p if all.find_index({ y => y.uri == x.uri }) is .None].len()
+        "${counted(p)}; $missing of the first way's are missing, $more are only here, $days have another day"
+    })
+    told(mut t, "the pins", try {
+        let quick = s.pins()?
+        if quick != [x.uri.clone() for x in all if x.pinned] { fail wrong("the short question gives ${quick.len()} pins, the whole library ${[1u8 for x in all if x.pinned].len()}") }
+        "${quick.len()}"
+    })
+}
+
+priv fn counted(all: Vec<Entry>) -> str {
+    let n: [u64; 3] = [0, 0, 0]
+    for x in all {
+        if x.pinned { n[0] += 1 }
+        if x.added_ms > 0 { n[1] += 1 }
+        if x.played_ms > 0 { n[2] += 1 }
+    }
+    "${all.len()} things, ${n[0]} pinned, ${n[1]} with the day they came, ${n[2]} with their last play"
+}
+
+priv fn library_order(mut s: Session) -> Vec<str> needs { World } fails { Error } {
+    let (all, _) = root_list(mut s)?
+    [r.uri.clone() for r in all.rows]
+}
+
+/// Whether Spotify does not know any of our questions of this name any more.
+priv fn lost(s: Session, name: str) -> bool {
+    for q in QUERIES { if q.0 == name && !s.lost_queries.contains(q.1) { return false } }
+    true
+}
+
+/// Pins and moves the test playlist, and puts it back.
+priv fn test_place(mut s: Session, mut t: Tally, own: str) needs { World, std.sys.Stdio } {
+    if lost(s, "libraryV3") || lost(s, "pinLibraryItem") { put("note: pins are left out, for want of a named query") } else { told(mut t, "pin, and undo", try {
+        let before = s.pins()?
+        let u: Result<Undo, Error> = try s.pin(own)
+        if u is .Err(.Refused { why }) && !before.is_empty() {
+            "left out: $why"
+        } else {
+            let back = match u { .Ok(x) => x, .Err(e) => fail e }
+            let on = s.pins()?
+            let _ = s.undo(back)?
+            if !on.contains(own) || on.len() != before.len() + 1 { fail wrong("it is not among the ${on.len()} pins") }
+            if s.pins()? != before { fail wrong("the pins are not as they were") }
+            "${before.len()} pins, and one more for a moment"
+        }
+    }) }
+    told(mut t, "move it in the library, and undo", try {
+        let before = library_order(mut s)?
+        let rest = [u.clone() for u in before if u != own]
+        let u = s.arrange(own, .End)?
+        let end = library_order(mut s)?
+        let v = s.arrange(own, .Before(rest[0].clone()))?
+        if library_order(mut s)? != before { fail wrong("it did not go back to the top") }
+        let _ = s.undo(v)?
+        if library_order(mut s)? != end || end[end.len() - 1] != own { fail wrong("it is not at the end") }
+        let _ = s.undo(u)?
+        if library_order(mut s)? != before { fail wrong("the order is not as it was") }
+        "${before.len()} rows, each in its place again"
+    })
+}
+
+/// A folder of our own: made, filled with the test playlist, named anew, moved, emptied and taken away.
+priv fn test_folder(mut s: Session, mut t: Tally, own: str) needs { World, std.sys.Stdio } {
+    let made = ""
+    let before: Vec<str> = []
+    told(mut t, "make a folder", try {
+        before = library_order(mut s)?
+        let (f, _) = s.new_folder(TEST_NAME)?
+        made = f.clone()
+        let got = [x.name.clone() for x in s.library()?.folders if x.uri == f]
+        if got != [TEST_NAME] { fail wrong("it is not there under its name") }
+        ""
+    })
+    if made.is_empty() { return }
+    told(mut t, "put the playlist into it, and undo", try {
+        let u = s.arrange(own, .Inside(made.clone()))?
+        let inside = [x.uri.text() for x in s.library()?.lists if x.inside == made]
+        let _ = s.undo(u)?
+        let after = [x.uri.text() for x in s.library()?.lists if x.inside == made]
+        if inside != [own.clone()] || !after.is_empty() { fail wrong("it held ${inside.len()} playlists, then ${after.len()}") }
+        ""
+    })
+    told(mut t, "rename and move the folder with the playlist in it, and undo", try {
+        let _ = s.arrange(own, .Inside(made.clone()))?
+        let u = s.rename_folder(made, "$TEST_NAME, 2 é")?
+        let name = [x.name.clone() for x in s.library()?.folders if x.uri == made]
+        let _ = s.undo(u)?
+        let top = library_order(mut s)?
+        let v = s.arrange(made, .End)?
+        let end = library_order(mut s)?
+        let _ = s.undo(v)?
+        if name != ["$TEST_NAME, 2 é"] { fail wrong("it did not get the other name") }
+        if end[end.len() - 2] != own { fail wrong("the playlist did not come along") }
+        if library_order(mut s)? != top { fail wrong("the order is not as it was") }
+        ""
+    })
+    // Whatever went wrong, the folder must not stay; its playlist does, and is removed by itself.
+    told(mut t, "take the folder away", try {
+        let _ = s.drop_folder(made)?
+        if library_order(mut s)?.len() != before.len() { fail wrong("the library has another length than before. PLEASE LOOK for a folder \"$TEST_NAME\"") }
+        ""
+    })
+}
+
+/// Names and words, step by step. What was read after each step is told when something is wrong, or when `aloud`.
+priv fn test_words(mut s: Session, mut t: Tally, mut p: Playlist, aloud: bool) needs { World, std.sys.Stdio } {
+    let said: Vec<str> = []
+    let (name, about): (str, str) = (TEST_NAME, TEST_ABOUT)
+    let (name2, about2) = ("$TEST_NAME (2)", "Other words.")
+    let bad = t.bad
+    told(mut t, "rename and describe, and undo", try {
+        words_are(mut s, mut said, "at first", p, name, about)?
+        let a = s.rename(mut p, name2)?
+        words_are(mut s, mut said, "renamed", p, name2, about)?
+        let b = s.describe(mut p, about2)?
+        words_are(mut s, mut said, "described", p, name2, about2)?
+        let _ = s.undo(b)?
+        words_are(mut s, mut said, "words undone", p, name2, about)?
+        let _ = s.undo(a)?
+        words_are(mut s, mut said, "name undone", p, name, about)?
+        ""
+    })
+    told(mut t, "both in one change, and undo", try {
+        p = s.playlist(p.uri, 0, 0)?
+        let c = reword(mut s, mut p, .Some(name2.clone()), .Some(about2.clone()))?
+        words_are(mut s, mut said, "both at once", p, name2, about2)?
+        let _ = s.undo(c)?
+        words_are(mut s, mut said, "both undone", p, name, about)?
+        ""
+    })
+    // This order and haste failed on the real Spotify once.
+    told(mut t, "names and words in haste", try {
+        p = s.playlist(p.uri, 0, 0)?
+        let _ = s.rename(mut p, name2)?
+        let _ = s.describe(mut p, about2)?
+        words_are(mut s, mut said, "in haste, forth", p, name2, about2)?
+        let _ = reword(mut s, mut p, .Some(name2.clone()), .Some(about.clone()))?
+        let _ = reword(mut s, mut p, .Some(name.clone()), .Some(about.clone()))?
+        words_are(mut s, mut said, "in haste, back", p, name, about)?
+        ""
+    })
+    if aloud || t.bad > bad { for x in said { put("            $x") } }
+}
+
+/// Reads the list's words and compares them.
+priv fn words_are(mut s: Session, mut said: Vec<str>, step: str, p: Playlist, name: str, about: str) needs { World } fails { Error } {
+    let q = s.playlist(p.uri, 0, 0)?
+    let now = "\"${q.name}\", \"${q.about}\", state ${count_of(q.revision)}"
+    said.push("$step: read $now")
+    if q.name != name || q.about != about { fail wrong("$step: expected \"$name\", \"$about\", but read $now") }
+}
+
+priv fn test_like(mut s: Session, mut t: Tally, songs: Vec<Track>) needs { World, std.sys.Stdio } {
+    told(mut t, "like a song, and unlike it", try {
+        let uris = [x.uri for x in songs]
+        let known = s.is_saved(uris)?
+        let which: Option<Uri> = .None
+        for i in 0..uris.len() { if !known[i] && which is .None { which = .Some(uris[i]) } }
+        if which is .Some(u) {
+            let back = s.save([u])?
+            let on = s.is_saved([u])?[0]
+            let _ = s.undo(back)?
+            let off = !s.is_saved([u])?[0]
+            if !on || !off { fail wrong(if on { "it is still liked: $u" } else { "it was not liked" }) }
+            ""
+        } else { "left out: you like them all" }
+    })
+}

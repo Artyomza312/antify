@@ -1,0 +1,28 @@
+[package]
+name = "fake"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[profile.dev]
+opt-level = 1
+debug = false
+[dependencies]
+librespot-core = { path = "../core", default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-protocol = { path = "../protocol" }
+librespot-metadata = { path = "../metadata", default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-audio = { path = "../audio", default-features = false, features = ["rustls-tls-native-roots"] }
+protobuf = "3.7"
+protobuf-json-mapping = "3.7"
+shannon = "0.2"
+rsa = "0.9"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = "0.10"
+hmac = "0.12"
+num-bigint = "0.4"
+aes = "0.8"
+ctr = "0.9"
+base64 = "0.22"
+hex = "0.4"
+serde_json = "1"
+env_logger = "0.11"
+tokio = { version = "1", features = ["full"] }
